@@ -1,0 +1,35 @@
+[project]
+name = "fornax-api"
+dynamic = ["version"]
+description = "Serverless Snowflake data export via REST API: sync JSON/CSV responses or async results written to S3"
+readme = "README.md"
+requires-python = ">=3.14"
+authors = [
+    { name = "Vitaliy Boyarsky", email = "boyarsky.vitaliy@live.com" },
+]
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+    "pytest-xdist==3.8.0",
+    "ruff==0.17.6",
+    "isort==9.0.2",
+    "setuptools==84.2.1",
+]
+
+[tool.isort]
+line_length = 120
+multi_line_output = 5
+include_trailing_comma = true
+
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fornax"]
