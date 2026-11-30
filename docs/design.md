@@ -183,11 +183,13 @@ Data parameters are passed in the JSON request body (if there are no required pa
 - **`/sync`**: only `format` — `JSON` (default) or `CSV`.
 - **`/async`**: `format` and `compression` (`CSV` and `PARQUET` are exported with `HEADER = TRUE`):
 
-| Format (`/async`) | Allowed `compression`                                                     | Default  |
-|-------------------|---------------------------------------------------------------------------|----------|
-| `CSV` (default)   | `AUTO`, `GZIP`, `BZ2`, `BROTLI`, `ZSTD`, `DEFLATE`, `RAW_DEFLATE`, `NONE` | `GZIP`   |
-| `JSON`            | same as CSV                                                               | `GZIP`   |
-| `PARQUET`         | `AUTO`, `LZO`, `SNAPPY`, `NONE`                                           | `SNAPPY` |
+| Format (`/async`) | Allowed `compression`  | Default  |
+|-------------------|------------------------|----------|
+| `CSV` (default)   | `GZIP`, `ZSTD`, `NONE` | `GZIP`   |
+| `JSON`            | same as CSV            | `GZIP`   |
+| `PARQUET`         | `SNAPPY`, `NONE`       | `SNAPPY` |
+
+The list is a deliberate subset of what Snowflake can unload: only codecs that common readers (pandas, polars, DuckDB, Spark, pyarrow) handle out of the box. `AUTO` is omitted (it is GZIP for CSV/JSON and SNAPPY for Parquet), as are `BZ2`/`BROTLI`/`DEFLATE`/`RAW_DEFLATE` (rarely used for data exchange) and `LZO` (limited reader support). Snowflake does not unload Parquet with ZSTD or GZIP.
 
 Format specifics:
 

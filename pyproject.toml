@@ -8,6 +8,7 @@ authors = [
     { name = "Vitaliy Boyarsky", email = "boyarsky.vitaliy@live.com" },
 ]
 dependencies = [
+    "aws-lambda-powertools>=3.41.0",
     "pydantic>=2.14.4",
     "pyyaml>=6.0.4",
 ]
@@ -32,6 +33,7 @@ dev = [
 line_length = 120
 multi_line_output = 5
 include_trailing_comma = true
+extend_skip = ["cdk.out"]
 
 [build-system]
 requires = ["hatchling", "hatch-vcs"]

@@ -10,9 +10,9 @@ from fornax.cdk import FornaxApi
 EXAMPLE_REPORTS = Path(__file__).parents[4] / 'examples' / 'reports'
 
 
-def synth(reports_dir) -> Template:
-    stack = cdk.Stack(cdk.App(), 'Test')
-    FornaxApi(stack, 'Api', reports_dir=reports_dir)
+def synth(reports_dir, **kwargs) -> Template:
+    stack = cdk.Stack(cdk.App(context={'aws:cdk:bundling-stacks': []}), 'Test')
+    FornaxApi(stack, 'Api', reports_dir=reports_dir, **kwargs)
     return Template.from_stack(stack)
 
 
@@ -28,6 +28,7 @@ def test_lambda_function(template):
         'Handler': 'fornax.handler.lambda_handler',
         'MemorySize': 512,
         'Timeout': 30,
+        'Environment': {'Variables': {'FORNAX_REPORTS_DIR': 'reports'}},
     })
     template.has_resource_properties('AWS::Logs::LogGroup', {'RetentionInDays': 30})
 

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Any
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic.alias_generators import to_camel
 
+API_VERSION = 'v1'
 TENANT_ID_PATTERN = r'^[a-zA-Z0-9_-]{1,64}$'
 REPORT_PATH_SEGMENT_PATTERN = r'^[a-zA-Z0-9_-]+$'
 RESERVED_PATH_SEGMENTS = frozenset({'sync', 'async'})
@@ -68,3 +72,64 @@ class Report(_Model):
 
     def is_visible_to(self, tenant_id: str) -> bool:
         return self.audience is None or tenant_id in self.audience
+
+
+class SyncFormat(StrEnum):
+    JSON = 'json'
+    CSV = 'csv'
+
+
+class AsyncFormat(StrEnum):
+    CSV = 'csv'
+    JSON = 'json'
+    PARQUET = 'parquet'
+
+    @property
+    def compressions(self) -> tuple[Compression, ...]:
+        """Allowed `compression` values for this format; the first one is the default."""
+
+        return _ASYNC_COMPRESSIONS[self]
+
+
+class Compression(StrEnum):
+    GZIP = 'gzip'
+    ZSTD = 'zstd'
+    SNAPPY = 'snappy'
+    NONE = 'none'
+
+
+_ASYNC_COMPRESSIONS: dict[AsyncFormat, tuple[Compression, ...]] = {
+    AsyncFormat.CSV: (Compression.GZIP, Compression.ZSTD, Compression.NONE),
+    AsyncFormat.JSON: (Compression.GZIP, Compression.ZSTD, Compression.NONE),
+    AsyncFormat.PARQUET: (Compression.SNAPPY, Compression.NONE),
+}
+
+
+class RunStatus(StrEnum):
+    SUBMITTED = 'SUBMITTED'
+    RUNNING = 'RUNNING'
+    COMPLETED = 'COMPLETED'
+    FAILED = 'FAILED'
+    CANCELLED = 'CANCELLED'
+    EXPIRED = 'EXPIRED'
+
+    @property
+    def is_terminal(self) -> bool:
+        return self not in {RunStatus.SUBMITTED, RunStatus.RUNNING}
+
+
+class Run(_Model):
+    """Public state of an async run; fields that do not apply to the status are left as `None`."""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+    run_id: UUID
+    status: RunStatus
+    created_at: datetime
+    updated_at: datetime | None = None
+    finished_at: datetime | None = None
+    expires_at: datetime | None = None
+    links: tuple[str, ...] | None = None
+
+    def to_response(self) -> dict[str, Any]:
+        return self.model_dump(mode='json', by_alias=True, exclude_none=True)

@@ -1,0 +1,71 @@
+"""Business logic behind the API; Snowflake and DynamoDB are not wired yet, so runs are stubbed."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID, uuid7
+
+from fornax.models import AsyncFormat, Compression, Mode, Report, Run, RunStatus, SyncFormat
+from fornax.reports import ReportRegistry
+
+
+class ReportNotFoundError(Exception):
+    """The report or run does not exist, is not visible to the tenant, or the mode is disabled."""
+
+
+@dataclass(frozen=True)
+class ReportPage:
+    reports: list[Report]
+    last_path: str | None
+    """Path of the last report on the page when more reports follow; `None` on the last page."""
+
+
+class ExportService:
+    def __init__(self, registry: ReportRegistry, clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+        self._registry = registry
+        self._clock = clock
+
+    def list_reports(self, tenant_id: str, limit: int, after: str | None = None) -> ReportPage:
+        visible = [r for r in self._registry if r.is_visible_to(tenant_id) and (after is None or r.path > after)]
+        page = visible[:limit]
+        return ReportPage(page, page[-1].path if len(visible) > limit else None)
+
+    def get_report(self, tenant_id: str, path: str, mode: Mode | None = None) -> Report:
+        report = self._registry.get(path)
+        if report is None or not report.is_visible_to(tenant_id) or (mode is not None and mode not in report.modes):
+            raise ReportNotFoundError(path)
+        return report
+
+    def run_sync(self, tenant_id: str, path: str, fmt: SyncFormat, parameters: dict[str, Any]) -> list[dict[str, Any]]:
+        self.get_report(tenant_id, path, Mode.SYNC)
+        del fmt, parameters  # stub: used once Snowflake is wired
+        return []
+
+    def submit_async(
+        self, tenant_id: str, path: str, fmt: AsyncFormat, compression: Compression, parameters: dict[str, Any]
+    ) -> Run:
+        self.get_report(tenant_id, path, Mode.ASYNC)
+        del fmt, compression, parameters  # stub: used once Snowflake is wired
+        return Run(run_id=uuid7(), status=RunStatus.SUBMITTED, created_at=self._now())
+
+    def get_run(self, tenant_id: str, path: str, run_id: UUID) -> Run:
+        self.get_report(tenant_id, path, Mode.ASYNC)
+        # stub: no DynamoDB yet, every run is reported as RUNNING
+        return Run(run_id=run_id, status=RunStatus.RUNNING, created_at=_created_at(run_id), updated_at=self._now())
+
+    def cancel_run(self, tenant_id: str, path: str, run_id: UUID) -> Run:
+        self.get_report(tenant_id, path, Mode.ASYNC)
+        # stub: no Snowflake/DynamoDB yet, every run is cancelled successfully
+        return Run(run_id=run_id, status=RunStatus.CANCELLED, created_at=_created_at(run_id), finished_at=self._now())
+
+    def _now(self) -> datetime:
+        return self._clock().replace(microsecond=0)
+
+
+def _created_at(run_id: UUID) -> datetime:
+    """UUID v7 embeds the creation time (ms since epoch in the top 48 bits)."""
+
+    return datetime.fromtimestamp((run_id.int >> 80) / 1000, UTC).replace(microsecond=0)

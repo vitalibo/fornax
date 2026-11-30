@@ -1,7 +1,10 @@
+from datetime import UTC, datetime
+from uuid import UUID
+
 import pytest
 from pydantic import ValidationError
 
-from fornax.models import Mode, Report, SnowflakeSpec
+from fornax.models import AsyncFormat, Compression, Mode, Report, Run, RunStatus, SnowflakeSpec
 
 
 def make_report(**overrides):
@@ -93,3 +96,47 @@ def test_report_is_immutable():
 
     with pytest.raises(ValidationError, match='frozen'):
         report.description = 'changed'
+
+
+@pytest.mark.parametrize(
+    ('status', 'terminal'),
+    [
+        (RunStatus.SUBMITTED, False),
+        (RunStatus.RUNNING, False),
+        (RunStatus.COMPLETED, True),
+        (RunStatus.FAILED, True),
+        (RunStatus.CANCELLED, True),
+        (RunStatus.EXPIRED, True),
+    ],
+)
+def test_run_status_is_terminal(status, terminal):
+    assert status.is_terminal is terminal
+
+
+def test_run_to_response_uses_camel_case_and_skips_missing_fields():
+    run = Run(
+        run_id=UUID('019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a'),
+        status=RunStatus.COMPLETED,
+        created_at=datetime(2026, 11, 26, 0, 15, tzinfo=UTC),
+        finished_at=datetime(2026, 11, 26, 0, 16, 42, tzinfo=UTC),
+        links=('https://a', 'https://b'),
+    )
+
+    assert run.to_response() == {
+        'runId': '019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a',
+        'status': 'COMPLETED',
+        'createdAt': '2026-11-26T00:15:00Z',
+        'finishedAt': '2026-11-26T00:16:42Z',
+        'links': ['https://a', 'https://b'],
+    }
+
+
+def test_async_compressions_defaults():
+    assert {fmt: fmt.compressions[0] for fmt in AsyncFormat} == {
+        AsyncFormat.CSV: Compression.GZIP,
+        AsyncFormat.JSON: Compression.GZIP,
+        AsyncFormat.PARQUET: Compression.SNAPPY,
+    }
+    assert AsyncFormat.CSV.compressions == (Compression.GZIP, Compression.ZSTD, Compression.NONE)
+    assert AsyncFormat.JSON.compressions == AsyncFormat.CSV.compressions
+    assert AsyncFormat.PARQUET.compressions == (Compression.SNAPPY, Compression.NONE)

@@ -1,37 +1,292 @@
+import base64
 import json
+from unittest import mock
 
-from fornax.handler import lambda_handler
+import pytest
+
+from fornax.handler import create_app, handle
+from fornax.models import Report
+from fornax.reports import ReportRegistry
+from fornax.service import ExportService
+
+RUN_ID = '019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a'
 
 
-def make_event(headers=None):
-    return {
-        'httpMethod': 'GET',
-        'resource': '/reports/sales/summary/async/{runId}',
-        'pathParameters': {'runId': '019ac2f4'},
-        'headers': headers,
-        'requestContext': {'requestId': 'apigw-request-id'},
+def make_registry():
+    return ReportRegistry(
+        Report.model_validate({'path': path, 'snowflake': {'query': 'SELECT 1'}} | extra)
+        for path, extra in [
+            ('customers', {}),
+            ('sales/summary', {'description': 'Sales', 'parameters': {'type': 'object'}, 'audience': ['acme']}),
+            ('sales/daily', {'modes': ['sync']}),
+            ('inventory/snapshot', {'modes': ['async']}),
+            ('secret', {'audience': ['globex']}),
+        ]
+    )
+
+
+class Client:
+    def __init__(self, tenant='acme', service=None):
+        registry = make_registry()
+        self.app = create_app(registry, service or ExportService(registry))
+        self.tenant = tenant
+
+    def request(self, method, path, query=None, body=None, headers=None):
+        headers = ({'X-Tenant-Id': self.tenant} if self.tenant is not None else {}) | (headers or {})
+        event = {
+            'httpMethod': method,
+            'path': path,
+            'resource': path,
+            'queryStringParameters': query,
+            'multiValueQueryStringParameters': {k: [v] for k, v in query.items()} if query else None,
+            'headers': headers or {},
+            'multiValueHeaders': {k: [v] for k, v in (headers or {}).items()},
+            'body': body,
+            'isBase64Encoded': False,
+            'requestContext': {'requestId': 'gw-request-id', 'stage': 'v1'},
+        }
+        response = handle(self.app, event, None)
+        headers = {k: v[0] for k, v in response['multiValueHeaders'].items()}
+        content = json.loads(response['body']) if headers['Content-Type'] == 'application/json' else response['body']
+        return response['statusCode'], headers, content
+
+
+@pytest.fixture
+def invoke():
+    return Client().request
+
+
+def error(status, message, errors=None, request_id='gw-request-id'):
+    body = {'status': status, 'message': message}
+    if errors:
+        body['errors'] = errors
+    return body | {'requestId': request_id}
+
+
+def field(location, type_, msg, original):
+    return {location: {'details': [{'type': type_, 'msg': msg}], 'original': original}}
+
+
+def test_list_reports(invoke):
+    status, headers, body = invoke('GET', '/reports')
+
+    assert status == 200
+    assert headers['X-Request-Id'] == 'gw-request-id'
+    assert body == {
+        'reports': [
+            {'path': 'customers', 'description': '', 'modes': ['sync', 'async']},
+            {'path': 'inventory/snapshot', 'description': '', 'modes': ['async']},
+            {'path': 'sales/daily', 'description': '', 'modes': ['sync']},
+            {'path': 'sales/summary', 'description': 'Sales', 'modes': ['sync', 'async']},
+        ],
     }
 
 
-def test_lambda_handler_returns_not_implemented():
-    response = lambda_handler(make_event({'x-request-id': 'client-id'}), None)
+def test_list_reports_pagination(invoke):
+    _, _, first = invoke('GET', '/reports', {'limit': '3'})
+    _, _, second = invoke('GET', '/reports', {'LIMIT': '3', 'nextToken': first['nextToken']})
 
-    assert response['statusCode'] == 501
-    assert response['headers'] == {'Content-Type': 'application/json', 'X-Request-Id': 'client-id'}
-    assert json.loads(response['body']) == {
-        'status': 501,
-        'message': 'Not Implemented',
-        'requestId': 'client-id',
-        'route': {
-            'method': 'GET',
-            'resource': '/reports/sales/summary/async/{runId}',
-            'pathParameters': {'runId': '019ac2f4'},
-        },
+    assert [r['path'] for r in first['reports']] == ['customers', 'inventory/snapshot', 'sales/daily']
+    assert json.loads(base64.urlsafe_b64decode(first['nextToken'])) == {'lastPath': 'sales/daily'}
+    assert [r['path'] for r in second['reports']] == ['sales/summary']
+    assert 'nextToken' not in second
+
+
+@pytest.mark.parametrize('limit', ['0', '101', 'ten', '-1', '1.5'])
+def test_list_reports_invalid_limit(invoke, limit):
+    status, _, body = invoke('GET', '/reports', {'limit': limit})
+
+    assert status == 400
+    msg = 'Limit must be an integer between 1 and 100'
+    assert body == error(400, 'Bad Request', field('query.limit', 'range', msg, limit))
+
+
+@pytest.mark.parametrize(
+    'token', ['!!!', base64.urlsafe_b64encode(b'[1]').decode(), base64.urlsafe_b64encode(b'{"lastPath": 1}').decode()]
+)
+def test_list_reports_invalid_token(invoke, token):
+    status, _, body = invoke('GET', '/reports', {'nextToken': token})
+
+    assert status == 400
+    assert body['errors'] == field('query.nextToken', 'invalid', 'Invalid nextToken', token)
+
+
+def test_unknown_query_parameter(invoke):
+    status, _, body = invoke('GET', '/reports', {'limit': '1', 'Sort': 'path'})
+
+    assert status == 400
+    assert body['errors'] == field('query.Sort', 'unknown', "Unknown query parameter 'Sort'", 'path')
+
+
+def test_describe_report(invoke):
+    status, _, body = invoke('GET', '/reports/sales/summary', headers={'x-request-id': 'client-id'})
+
+    assert status == 200
+    assert body == {
+        'path': 'sales/summary',
+        'description': 'Sales',
+        'modes': ['sync', 'async'],
+        'parameters': {'type': 'object'},
     }
 
 
-def test_lambda_handler_falls_back_to_gateway_request_id():
-    response = lambda_handler(make_event(None), None)
+@pytest.mark.parametrize(
+    ('method', 'path'),
+    [
+        ('GET', '/reports/secret'),
+        ('POST', '/reports/secret/sync'),
+        ('GET', f'/reports/secret/async/{RUN_ID}'),
+        ('GET', '/reports/unknown'),
+        ('POST', '/reports/sales/daily/async'),
+        ('POST', '/reports/inventory/snapshot/sync'),
+        ('GET', '/reports/customers/async/not-a-uuid'),
+        ('GET', '/reports/customers/async/6f1c3a52-0b8e-4c55-9d3e-2a6f9b7c1d40'),
+    ],
+)
+def test_not_found(invoke, method, path):
+    status, _, body = invoke(method, path, headers={'X-Request-Id': 'client-id'})
 
-    assert response['headers']['X-Request-Id'] == 'apigw-request-id'
-    assert json.loads(response['body'])['requestId'] == 'apigw-request-id'
+    assert status == 404
+    assert body == error(404, 'Not Found', request_id='client-id')
+
+
+@pytest.mark.parametrize('tenant', [None, '', 'acme corp', 'a' * 65])
+def test_forbidden_without_valid_tenant(tenant):
+    status, _, body = Client(tenant=tenant).request('GET', '/reports')
+
+    assert status == 403
+    assert body == error(403, 'Forbidden')
+
+
+def test_tenant_header_is_case_insensitive():
+    status, _, body = Client(tenant=None).request('GET', '/reports/secret', headers={'x-tenant-id': 'globex'})
+
+    assert status == 200
+    assert body['path'] == 'secret'
+
+
+def test_tenant_controls_visibility():
+    _, _, body = Client(tenant='globex').request('GET', '/reports')
+
+    assert [r['path'] for r in body['reports']] == ['customers', 'inventory/snapshot', 'sales/daily', 'secret']
+
+
+def test_run_sync_json(invoke):
+    status, headers, body = invoke('POST', '/reports/sales/daily/sync', body='{"day": "2026-01-01"}')
+
+    assert status == 200
+    assert headers['Content-Type'] == 'application/json'
+    assert body == {'data': []}
+
+
+def test_run_sync_csv(invoke):
+    status, headers, body = invoke('POST', '/reports/sales/daily/sync', {'format': 'CSV'})
+
+    assert status == 200
+    assert headers['Content-Type'] == 'text/csv'
+    assert not body
+
+
+def test_run_sync_invalid_format(invoke):
+    status, _, body = invoke('POST', '/reports/sales/daily/sync', {'format': 'parquet'})
+
+    assert status == 400
+    assert body['errors'] == field('query.format', 'enum', "Format 'parquet' is not one of: json, csv", 'parquet')
+
+
+@pytest.mark.parametrize(
+    ('raw', 'expected'),
+    [
+        ('{', field('body', 'json_invalid', 'Request body is not valid JSON', None)),
+        ('[1, 2]', field('body', 'object', 'Request body must be a JSON object', [1, 2])),
+    ],
+)
+def test_invalid_body(invoke, raw, expected):
+    status, _, body = invoke('POST', '/reports/customers/async', body=raw)
+
+    assert status == 400
+    assert body['errors'] == expected
+
+
+def test_submit_async(invoke):
+    status, headers, body = invoke('POST', '/reports/customers/async', {'format': 'parquet'}, body='')
+
+    assert status == 202
+    assert headers['Location'] == f'/v1/reports/customers/async/{body["runId"]}'
+    assert body['status'] == 'SUBMITTED'
+    assert set(body) == {'runId', 'status', 'createdAt'}
+
+
+@pytest.mark.parametrize(
+    ('query', 'expected'),
+    [
+        ({}, ('csv', 'gzip')),
+        ({'format': 'JSON'}, ('json', 'gzip')),
+        ({'format': 'parquet'}, ('parquet', 'snappy')),
+        ({'Format': 'csv', 'COMPRESSION': 'Zstd'}, ('csv', 'zstd')),
+        ({'format': 'json', 'compression': 'none'}, ('json', 'none')),
+        ({'format': 'parquet', 'compression': 'NONE'}, ('parquet', 'none')),
+    ],
+)
+def test_submit_async_format_and_compression(query, expected):
+    service = mock.Mock(wraps=ExportService(make_registry()))
+
+    status, _, _ = Client(service=service).request('POST', '/reports/customers/async', query)
+
+    assert status == 202
+    _, _, fmt, compression, _ = service.submit_async.call_args.args
+    assert (fmt.value, compression.value) == expected
+
+
+@pytest.mark.parametrize('compression', ['lzo', 'bz2', 'auto'])
+def test_submit_async_unknown_compression(invoke, compression):
+    status, _, body = invoke('POST', '/reports/customers/async', {'compression': compression})
+
+    assert status == 400
+    msg = f"Compression {compression!r} is not supported for format 'csv'"
+    assert body['errors'] == field('query.compression', 'enum', msg, compression)
+
+
+def test_submit_async_unsupported_compression(invoke):
+    status, _, body = invoke('POST', '/reports/customers/async', {'format': 'parquet', 'compression': 'gzip'})
+
+    assert status == 400
+    assert body == error(
+        400,
+        'Bad Request',
+        field('query.compression', 'enum', "Compression 'gzip' is not supported for format 'parquet'", 'gzip'),
+    )
+
+
+def test_get_run(invoke):
+    status, headers, body = invoke('GET', f'/reports/customers/async/{RUN_ID}')
+
+    assert status == 200
+    assert headers['Retry-After'] == '10'
+    assert body['runId'] == RUN_ID
+    assert body['status'] == 'RUNNING'
+
+
+def test_cancel_run(invoke):
+    status, headers, body = invoke('DELETE', f'/reports/inventory/snapshot/async/{RUN_ID}')
+
+    assert status == 200
+    assert 'Retry-After' not in headers
+    assert body['status'] == 'CANCELLED'
+    assert set(body) == {'runId', 'status', 'createdAt', 'finishedAt'}
+
+
+def test_stage_prefix_is_stripped(invoke):
+    status, _, _ = invoke('GET', '/v1/reports/customers')
+
+    assert status == 200
+
+
+def test_unexpected_error():
+    service = mock.Mock()
+    service.list_reports.side_effect = RuntimeError('boom')
+
+    status, _, body = Client(service=service).request('GET', '/reports')
+
+    assert status == 500
+    assert body == error(500, 'Internal Server Error')

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import shutil
-import tempfile
 from pathlib import Path
 
 from aws_cdk import Duration, Stack
@@ -11,13 +9,15 @@ from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
 from constructs import Construct
 
-import fornax
+from fornax.cdk.bundling import PACKAGED_REPORTS_DIR, lambda_code
 from fornax.cdk.openapi import build_openapi
+from fornax.handler import REPORTS_DIR_ENV
+from fornax.models import API_VERSION
 from fornax.reports import ReportRegistry
 
-STAGE_NAME = 'v1'
 LAMBDA_HANDLER = 'fornax.handler.lambda_handler'
-PACKAGED_REPORTS_DIR = 'reports'
+THROTTLING_RATE_LIMIT = 10
+THROTTLING_BURST_LIMIT = 20
 
 
 class FornaxApi(Construct):
@@ -29,8 +29,6 @@ class FornaxApi(Construct):
         construct_id: str,
         *,
         reports_dir: str | Path,
-        throttling_rate_limit: int = 10,
-        throttling_burst_limit: int = 20,
     ) -> None:
         super().__init__(scope, construct_id)
 
@@ -42,9 +40,10 @@ class FornaxApi(Construct):
             runtime=lambda_.Runtime.PYTHON_3_14,
             architecture=lambda_.Architecture.ARM_64,
             handler=LAMBDA_HANDLER,
-            code=lambda_.Code.from_asset(str(_stage_lambda_code(Path(reports_dir)))),
+            code=lambda_code(Path(reports_dir)),
             memory_size=512,
             timeout=Duration.seconds(30),
+            environment={REPORTS_DIR_ENV: PACKAGED_REPORTS_DIR},
             log_group=logs.LogGroup(self, 'FunctionLogs', retention=logs.RetentionDays.ONE_MONTH),
         )
 
@@ -60,9 +59,9 @@ class FornaxApi(Construct):
             endpoint_types=[apigw.EndpointType.REGIONAL],
             cloud_watch_role=False,
             deploy_options=apigw.StageOptions(
-                stage_name=STAGE_NAME,
-                throttling_rate_limit=throttling_rate_limit,
-                throttling_burst_limit=throttling_burst_limit,
+                stage_name=API_VERSION,
+                throttling_rate_limit=THROTTLING_RATE_LIMIT,
+                throttling_burst_limit=THROTTLING_BURST_LIMIT,
             ),
         )
         # SpecRestApi does not hash an inline definition into the deployment; without this,
@@ -74,16 +73,3 @@ class FornaxApi(Construct):
             principal=iam.ServicePrincipal('apigateway.amazonaws.com'),
             source_arn=self.api.arn_for_execute_api(method='*', path='/*', stage='*'),
         )
-
-
-def _stage_lambda_code(reports_dir: Path) -> Path:
-    """Assemble the Lambda package: the `fornax` runtime modules (without `cdk`) plus the YAML reports."""
-
-    staging = Path(tempfile.mkdtemp(prefix='fornax-lambda-'))
-    shutil.copytree(
-        Path(fornax.__file__).parent,
-        staging / 'fornax',
-        ignore=shutil.ignore_patterns('cdk', '__pycache__', '*.pyc'),
-    )
-    shutil.copytree(reports_dir, staging / PACKAGED_REPORTS_DIR, ignore=shutil.ignore_patterns('.*'))
-    return staging
