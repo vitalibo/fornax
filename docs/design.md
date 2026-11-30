@@ -174,6 +174,9 @@ Overrides the global `SnowflakeConfig`. The `warehouse`, `role`, `database`, `sc
 - Jinja2 is used only for structural logic (`{% if ... %}`, `{% for ... %}`).
 - Parameter values from the request body are inserted via `{{ bind('name') }}` or `{{ bind_list('name') }}` (for `IN (...)`), and trusted context from the JWT via `{{ bind_context('tenant_id') }}` (isolated from `body`; the client cannot spoof it).
 - Each call emits `?` into the SQL and adds a typed value to the Snowflake SQL API `bindings` (`"1"`, `"2"`, …) — no conflicts with type casts (`::date`) and no risk of SQL injection.
+- Any other `{{ ... }}` output in `query` (e.g. `{{ region }}` or a literal) is rejected at render time, so values cannot bypass `bindings`. Templates run in a Jinja2 sandbox with strict undefined variables.
+- Bindings are numbered when a placeholder is written to the SQL, not when `bind()` is called, so the order of `bindings` always matches the order of `?` (including `{% set %}` and loops).
+- Types: strings → `TEXT`, integers → `FIXED`, floats → `REAL`, booleans → `BOOLEAN`, `null` → `TEXT` with a `null` value; arrays only via `bind_list()` (non-empty), objects are not supported.
 - The data isolation approach in Snowflake (filter by `tenant_id`, separate schemas/roles, or RLS) is chosen by the report author.
 
 ### Formats and Compression

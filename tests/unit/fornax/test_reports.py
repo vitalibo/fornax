@@ -84,3 +84,16 @@ def test_example_reports_are_valid():
     registry = ReportRegistry.from_directory(Path(__file__).parents[3] / 'examples' / 'reports')
 
     assert [r.path for r in registry] == ['customers', 'inventory/snapshot', 'sales/daily', 'sales/summary']
+
+
+def test_from_directory_rejects_invalid_templates(reports_dir):
+    reports_dir('bad_query.yaml', 'snowflake:\n  query: "SELECT {% if %}"\n')
+    reports_dir('bad_schema.yaml', 'snowflake:\n  query: SELECT 1\n  schema: "T_{{ tenant_id"\n')
+
+    with pytest.raises(ReportLoadError) as e:
+        ReportRegistry.from_directory(reports_dir.root)
+
+    assert [error.split(': invalid template')[0] for error in e.value.errors] == [
+        'bad_query: snowflake',
+        'bad_schema: snowflake',
+    ]

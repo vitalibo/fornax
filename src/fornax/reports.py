@@ -7,6 +7,7 @@ import yaml
 from pydantic import ValidationError
 
 from fornax.models import Report
+from fornax.renderer import QueryRenderer, RenderError
 
 REPORT_FILE_SUFFIX = '.yaml'
 
@@ -74,9 +75,15 @@ def load_report(file: Path, root: Path) -> Report:
         raise ReportLoadError([f'{path}: "path" is derived from the file location and must not be set'])
 
     try:
-        return Report.model_validate({**data, 'path': path})
+        report = Report.model_validate({**data, 'path': path})
     except ValidationError as e:
         raise ReportLoadError([f'{path}: {_format_validation_error(e)}']) from e
+
+    try:
+        QueryRenderer(report.snowflake)
+    except RenderError as e:
+        raise ReportLoadError([f'{path}: snowflake: {e}']) from e
+    return report
 
 
 def _format_validation_error(error: ValidationError) -> str:
