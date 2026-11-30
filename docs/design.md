@@ -197,6 +197,7 @@ The list is a deliberate subset of what Snowflake can unload: only codecs that c
 Format specifics:
 
 - **Column names** are not normalized and match what Snowflake returns (unquoted identifiers are uppercase, e.g. `ORDER_ID`).
+- **Value types in `/sync`:** `NUMBER` with scale 0 → integer, other numbers → float (`NaN`/`inf` as strings); `BOOLEAN` → boolean; `DATE`/`TIME`/`TIMESTAMP_*` → ISO 8601 strings with microsecond precision (`TIMESTAMP_NTZ` without an offset, `TIMESTAMP_LTZ` in UTC, `TIMESTAMP_TZ` with its own offset); `VARIANT`/`OBJECT`/`ARRAY` → JSON values; everything else → string. CSV uses the same values: `null` → empty, booleans → `true`/`false`, semi-structured values as compact JSON.
 - **`JSON` in `/async`:** Snowflake can unload `JSON` via `COPY INTO` only from a `VARIANT` column, so Fornax wraps the query in `SELECT OBJECT_CONSTRUCT_KEEP_NULL(*) FROM (<rendered_sql>)` (keeps `NULL` fields, as in `/sync`). The file format is NDJSON (one JSON object per line).
 - **`PARQUET`:** Snowflake does not unload `TIMESTAMP_TZ` / `TIMESTAMP_LTZ` columns to Parquet (the run ends up `FAILED`). The report must cast them to `TIMESTAMP_NTZ` or a string.
 

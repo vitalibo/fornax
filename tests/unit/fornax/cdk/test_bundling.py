@@ -23,7 +23,7 @@ def test_runtime_requirements_are_pinned_and_skip_extras():
 def test_runtime_requirements_of_fornax():
     names = {r.split('==')[0] for r in runtime_requirements()}
 
-    assert names == {'aws-lambda-powertools', 'jinja2', 'jsonschema', 'pydantic', 'pyyaml'}
+    assert names == {'aws-lambda-powertools', 'jinja2', 'jsonschema', 'pydantic', 'pyjwt[crypto]', 'pyyaml', 'urllib3'}
 
 
 @pytest.fixture

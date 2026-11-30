@@ -141,3 +141,29 @@ class Run(_Model):
 
     def to_response(self) -> dict[str, Any]:
         return self.model_dump(mode='json', by_alias=True, exclude_none=True)
+
+
+class RuntimeErrorType(StrEnum):
+    """Client-facing classes of SQL execution errors (`errors.runtime`); raw Snowflake details go to logs only."""
+
+    TIMEOUT = 'timeout'
+    COMPILATION = 'compilation'
+    EXECUTION = 'execution'
+    CANCELLED = 'cancelled'
+    STORAGE = 'storage'
+
+    @property
+    def message(self) -> str:
+        return _RUNTIME_ERROR_MESSAGES[self]
+
+    def to_errors(self) -> dict[str, Any]:
+        return {'runtime': {'details': [{'type': self.value, 'msg': self.message}]}}
+
+
+_RUNTIME_ERROR_MESSAGES = {
+    RuntimeErrorType.TIMEOUT: 'Query execution timed out',
+    RuntimeErrorType.COMPILATION: 'Failed to compile query',
+    RuntimeErrorType.EXECUTION: 'Query execution failed',
+    RuntimeErrorType.CANCELLED: 'Query execution was cancelled',
+    RuntimeErrorType.STORAGE: 'Failed to write export files to S3',
+}

@@ -1,4 +1,4 @@
-"""Business logic behind the API; Snowflake and DynamoDB are not wired yet, so runs are stubbed."""
+"""Business logic behind the API; `/sync` runs on Snowflake, async runs are still stubbed (no DynamoDB yet)."""
 
 from __future__ import annotations
 
@@ -8,9 +8,16 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid7
 
-from fornax.models import AsyncFormat, Compression, Mode, Report, Run, RunStatus, SyncFormat
+from fornax.models import AsyncFormat, Compression, Mode, Report, Run, RunStatus
+from fornax.renderer import QueryRenderer
 from fornax.reports import ReportRegistry
+from fornax.snowflake import ResultSet, StatementExecutor
 from fornax.validator import JsonSchemaValidator
+
+SYNC_TIMEOUT = 27
+"""Seconds; keeps `/sync` statements under the 29 s API Gateway integration timeout."""
+MAX_SYNC_RESULT_BYTES = 6 * 1024 * 1024
+"""Lambda's synchronous response payload limit."""
 
 
 class ReportNotFoundError(Exception):
@@ -33,10 +40,17 @@ class ReportPage:
 
 
 class ExportService:
-    def __init__(self, registry: ReportRegistry, clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+    def __init__(
+        self,
+        registry: ReportRegistry,
+        executor: StatementExecutor,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
         self._registry = registry
+        self._executor = executor
         self._clock = clock
         self._validators = {report.path: JsonSchemaValidator(report.parameters) for report in registry}
+        self._renderers = {report.path: QueryRenderer(report.snowflake) for report in registry}
 
     def list_reports(self, tenant_id: str, limit: int, after: str | None = None) -> ReportPage:
         visible = [r for r in self._registry if r.is_visible_to(tenant_id) and (after is None or r.path > after)]
@@ -49,10 +63,12 @@ class ExportService:
             raise ReportNotFoundError(path)
         return report
 
-    def run_sync(self, tenant_id: str, path: str, fmt: SyncFormat, parameters: dict[str, Any]) -> list[dict[str, Any]]:
-        self._validate(self.get_report(tenant_id, path, Mode.SYNC), parameters)
-        del fmt  # stub: used once Snowflake is wired
-        return []
+    def run_sync(self, tenant_id: str, path: str, parameters: dict[str, Any]) -> ResultSet:
+        report = self.get_report(tenant_id, path, Mode.SYNC)
+        self._validate(report, parameters)
+        statement = self._renderers[path].render(parameters, tenant_id, path)
+        timeout = min(report.snowflake.timeout or SYNC_TIMEOUT, SYNC_TIMEOUT)
+        return self._executor.execute(statement, timeout, uuid7(), MAX_SYNC_RESULT_BYTES)
 
     def submit_async(
         self, tenant_id: str, path: str, fmt: AsyncFormat, compression: Compression, parameters: dict[str, Any]

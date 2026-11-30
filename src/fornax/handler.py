@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import csv
+import io
 import json
 import os
 import re
@@ -19,7 +21,15 @@ from aws_lambda_powertools.utilities.data_classes import APIGatewayProxyEvent
 
 from fornax.models import API_VERSION, TENANT_ID_PATTERN, AsyncFormat, Compression, Report, Run, SyncFormat
 from fornax.reports import ReportRegistry
-from fornax.service import ExportService, InvalidParametersError, ReportNotFoundError
+from fornax.service import MAX_SYNC_RESULT_BYTES, ExportService, InvalidParametersError, ReportNotFoundError
+from fornax.snowflake import (
+    LazyExecutor,
+    ResultSet,
+    ResultTooLargeError,
+    SnowflakeUnavailableError,
+    StatementFailedError,
+    StatementTimeoutError,
+)
 
 REQUEST_ID_HEADER = 'X-Request-Id'
 RETRY_AFTER_SECONDS = 10
@@ -90,6 +100,29 @@ def create_app(
     def report_not_found(_: ReportNotFoundError) -> Response:
         return _error(app, ApiError(HTTPStatus.NOT_FOUND))
 
+    @app.exception_handler(StatementFailedError)
+    def statement_failed(exc: StatementFailedError) -> Response:
+        logger.warning(
+            'Statement failed',
+            extra={'code': exc.code, 'sql_state': exc.sql_state, 'handle': exc.handle, 'error': str(exc)},
+        )
+        return _error(app, ApiError(HTTPStatus.BAD_REQUEST, exc.error_type.to_errors()))
+
+    @app.exception_handler(StatementTimeoutError)
+    def statement_timeout(exc: StatementTimeoutError) -> Response:
+        logger.warning('Statement timed out', extra={'error': str(exc)})
+        return _error(app, ApiError(HTTPStatus.GATEWAY_TIMEOUT))
+
+    @app.exception_handler(ResultTooLargeError)
+    def result_too_large(exc: ResultTooLargeError) -> Response:
+        logger.warning('Result is too large', extra={'error': str(exc)})
+        return _error(app, ApiError(HTTPStatus.CONTENT_TOO_LARGE))
+
+    @app.exception_handler(SnowflakeUnavailableError)
+    def snowflake_unavailable(exc: SnowflakeUnavailableError) -> Response:
+        logger.error('Snowflake is unavailable', extra={'error': str(exc)})
+        return _error(app, ApiError(HTTPStatus.BAD_GATEWAY))
+
     @app.exception_handler(Exception)
     def unexpected(exc: Exception) -> Response:
         logger.error('Unexpected error', exc_info=exc)
@@ -112,10 +145,10 @@ def _register_report_routes(
     def run_sync() -> Response:
         query = _query(app.current_event, {'format'})
         fmt = _enum(query, 'format', SyncFormat, SyncFormat.JSON)
-        rows = service.run_sync(tenant_id(), path, fmt, _body(app.current_event))
+        result = service.run_sync(tenant_id(), path, _body(app.current_event))
         if fmt is SyncFormat.CSV:
-            return Response(HTTPStatus.OK, 'text/csv', '')  # stub: no columns without Snowflake metadata
-        return _json(HTTPStatus.OK, {'data': rows})
+            return Response(HTTPStatus.OK, 'text/csv', _csv(result))
+        return _json(HTTPStatus.OK, {'data': list(result.records())})
 
     @app.post(f'{base}/async')
     def submit_async() -> Response:
@@ -240,7 +273,25 @@ def _parse_run_id(value: str) -> UUID:
 
 
 def _json(status: HTTPStatus, body: dict[str, Any], headers: dict[str, str] | None = None) -> Response:
-    return Response(status, 'application/json', json.dumps(body), headers)
+    return Response(status, 'application/json', json.dumps(body, separators=(',', ':')), headers)
+
+
+def _csv(result: ResultSet) -> str:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator='\n')
+    writer.writerow(column.name for column in result.columns)
+    writer.writerows([_csv_value(value) for value in row] for row in result.rows)
+    return buffer.getvalue()
+
+
+def _csv_value(value: Any) -> Any:
+    if value is None:
+        return ''
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, dict | list):
+        return json.dumps(value, separators=(',', ':'))
+    return value
 
 
 def _error(app: APIGatewayRestResolver, exc: ApiError) -> Response:
@@ -258,12 +309,22 @@ def _request_id(event: APIGatewayProxyEvent) -> str:
 @cache
 def _default_app() -> Any:
     registry = ReportRegistry.from_directory(os.environ.get(REPORTS_DIR_ENV, 'reports'))
-    return create_app(registry, ExportService(registry))
+    return create_app(registry, ExportService(registry, LazyExecutor()))
 
 
 def handle(app: APIGatewayRestResolver, event: dict[str, Any], context: Any) -> dict[str, Any]:
     response = app.resolve(event, context)
-    response.setdefault('multiValueHeaders', {})[REQUEST_ID_HEADER] = [_request_id(app.current_event)]
+    request_id = _request_id(app.current_event)
+    if len(json.dumps(response)) > MAX_SYNC_RESULT_BYTES:
+        logger.warning('Response exceeds the Lambda payload limit')
+        body = {'status': 413, 'message': HTTPStatus.CONTENT_TOO_LARGE.phrase, 'requestId': request_id}
+        response = {
+            'statusCode': 413,
+            'multiValueHeaders': {'Content-Type': ['application/json']},
+            'body': json.dumps(body),
+            'isBase64Encoded': False,
+        }
+    response.setdefault('multiValueHeaders', {})[REQUEST_ID_HEADER] = [request_id]
     return response
 
 

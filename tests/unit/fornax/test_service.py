@@ -3,9 +3,11 @@ from uuid import UUID
 
 import pytest
 
-from fornax.models import AsyncFormat, Compression, Report, RunStatus, SyncFormat
+from fornax.models import AsyncFormat, Compression, Report, RunStatus
+from fornax.renderer import Binding
 from fornax.reports import ReportRegistry
 from fornax.service import ExportService, InvalidParametersError, ReportNotFoundError
+from tests.unit.fornax.fakes import FakeExecutor
 
 NOW = datetime(2026, 11, 30, 12, 0, 0, 123456, tzinfo=UTC)
 RUN_ID = UUID('019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a')
@@ -16,16 +18,21 @@ def report(path, **extra):
 
 
 @pytest.fixture
-def service():
+def executor():
+    return FakeExecutor()
+
+
+@pytest.fixture
+def service(executor):
     registry = ReportRegistry([
         report('a'),
         report('b', audience=['globex']),
-        report('c', modes=['sync']),
+        report('c', modes=['sync'], snowflake={'query': 'SELECT {{ bind_context("tenant_id") }}', 'timeout': 600}),
         report('d', modes=['async']),
         report('s', parameters={'type': 'object', 'required': ['day'], 'properties': {'day': {'type': 'string'}}}),
         report('e', audience=['acme', 'globex']),
     ])
-    return ExportService(registry, clock=lambda: NOW)
+    return ExportService(registry, executor, clock=lambda: NOW)
 
 
 @pytest.mark.parametrize(
@@ -57,13 +64,30 @@ def test_get_report_not_found(service, path):
         service.get_report('acme', path)
 
 
-def test_run_sync_stub(service):
-    assert service.run_sync('acme', 'c', SyncFormat.JSON, {}) == []
+def test_run_sync(service, executor):
+    assert service.run_sync('acme', 'c', {}) is executor.result
+
+    ((statement, timeout, request_id, max_result_bytes),) = executor.calls
+    assert statement.sql == 'SELECT ?'
+    assert statement.bindings == (Binding('TEXT', 'acme'),)
+    assert statement.session == {'QUERY_TAG': 'fornax:acme:c'}
+    assert timeout == 27
+    assert request_id.version == 7
+    assert max_result_bytes == 6 * 1024 * 1024
 
 
-def test_run_sync_disabled_mode(service):
+def test_run_sync_uses_shorter_report_timeout(executor):
+    registry = ReportRegistry([report('a', snowflake={'query': 'SELECT 1', 'timeout': 5})])
+
+    ExportService(registry, executor).run_sync('acme', 'a', {})
+
+    assert executor.calls[0][1] == 5
+
+
+def test_run_sync_disabled_mode(service, executor):
     with pytest.raises(ReportNotFoundError):
-        service.run_sync('acme', 'd', SyncFormat.JSON, {})
+        service.run_sync('acme', 'd', {})
+    assert not executor.calls
 
 
 def test_submit_async_stub(service):
@@ -105,7 +129,7 @@ def test_run_of_hidden_report(service, method):
 
 @pytest.mark.parametrize('method', ['run_sync', 'submit_async'])
 def test_invalid_parameters(service, method):
-    output = (SyncFormat.JSON,) if method == 'run_sync' else (AsyncFormat.CSV, Compression.GZIP)
+    output = () if method == 'run_sync' else (AsyncFormat.CSV, Compression.GZIP)
 
     with pytest.raises(InvalidParametersError) as e:
         getattr(service, method)('acme', 's', *output, {'day': 1})
@@ -115,5 +139,7 @@ def test_invalid_parameters(service, method):
     }
 
 
-def test_valid_parameters(service):
-    assert service.run_sync('acme', 's', SyncFormat.JSON, {'day': '2026-01-01'}) == []
+def test_valid_parameters(service, executor):
+    service.run_sync('acme', 's', {'day': '2026-01-01'})
+
+    assert len(executor.calls) == 1

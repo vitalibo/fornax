@@ -1,5 +1,6 @@
 import base64
 import json
+from http import HTTPStatus
 from unittest import mock
 
 import pytest
@@ -8,6 +9,15 @@ from fornax.handler import create_app, handle
 from fornax.models import Report
 from fornax.reports import ReportRegistry
 from fornax.service import ExportService
+from fornax.snowflake import (
+    Column,
+    ResultSet,
+    ResultTooLargeError,
+    SnowflakeUnavailableError,
+    StatementFailedError,
+    StatementTimeoutError,
+)
+from tests.unit.fornax.fakes import FakeExecutor
 
 RUN_ID = '019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a'
 
@@ -29,9 +39,10 @@ def make_registry():
 
 
 class Client:
-    def __init__(self, tenant='acme', service=None):
+    def __init__(self, tenant='acme', service=None, executor=None):
         registry = make_registry()
-        self.app = create_app(registry, service or ExportService(registry))
+        self.executor = executor or FakeExecutor()
+        self.app = create_app(registry, service or ExportService(registry, self.executor))
         self.tenant = tenant
 
     def request(self, method, path, query=None, body=None, headers=None):
@@ -57,6 +68,10 @@ class Client:
 @pytest.fixture
 def invoke():
     return Client().request
+
+
+def error_body(status, errors=None):
+    return error(status, HTTPStatus(status).phrase, errors)
 
 
 def error(status, message, errors=None, request_id='gw-request-id'):
@@ -174,20 +189,78 @@ def test_tenant_controls_visibility():
     assert [r['path'] for r in body['reports']] == ['customers', 'inventory/snapshot', 'sales/daily', 'secret']
 
 
-def test_run_sync_json(invoke):
-    status, headers, body = invoke('POST', '/reports/sales/daily/sync', body='{"day": "2026-01-01"}')
+RESULT = ResultSet(
+    (Column('ID', 'fixed', 0), Column('NAME', 'text'), Column('ACTIVE', 'boolean'), Column('TAGS', 'array')),
+    [[1, 'Alice, "A"', True, ['x', 'y']], [2, None, False, None]],
+)
+
+
+def test_run_sync_json():
+    status, headers, body = Client(executor=FakeExecutor(RESULT)).request(
+        'POST', '/reports/sales/daily/sync', body='{"day": "2026-01-01"}'
+    )
 
     assert status == 200
     assert headers['Content-Type'] == 'application/json'
-    assert body == {'data': []}
+    assert body == {
+        'data': [
+            {'ID': 1, 'NAME': 'Alice, "A"', 'ACTIVE': True, 'TAGS': ['x', 'y']},
+            {'ID': 2, 'NAME': None, 'ACTIVE': False, 'TAGS': None},
+        ],
+    }
 
 
-def test_run_sync_csv(invoke):
-    status, headers, body = invoke('POST', '/reports/sales/daily/sync', {'format': 'CSV'})
+def test_run_sync_csv():
+    status, headers, body = Client(executor=FakeExecutor(RESULT)).request(
+        'POST', '/reports/sales/daily/sync', {'format': 'CSV'}
+    )
 
     assert status == 200
     assert headers['Content-Type'] == 'text/csv'
-    assert not body
+    assert body == 'ID,NAME,ACTIVE,TAGS\n1,"Alice, ""A""",true,"[""x"",""y""]"\n2,,false,\n'
+
+
+def test_run_sync_empty_csv_has_header():
+    status, _, body = Client().request('POST', '/reports/sales/daily/sync', {'format': 'csv'})
+
+    assert status == 200
+    assert body == 'ID\n'
+
+
+@pytest.mark.parametrize(
+    ('error', 'status', 'errors'),
+    [
+        (
+            StatementFailedError('002003', '42S02', 'Object does not exist', 'h'),
+            400,
+            {'runtime': {'details': [{'type': 'compilation', 'msg': 'Failed to compile query'}]}},
+        ),
+        (
+            StatementFailedError('100051', '22012', 'Division by zero', 'h'),
+            400,
+            {'runtime': {'details': [{'type': 'execution', 'msg': 'Query execution failed'}]}},
+        ),
+        (ResultTooLargeError('too big'), 413, None),
+        (SnowflakeUnavailableError('down'), 502, None),
+        (StatementTimeoutError('slow'), 504, None),
+    ],
+)
+def test_run_sync_errors(error, status, errors):
+    code, _, body = Client(executor=FakeExecutor(error=error)).request('POST', '/reports/sales/daily/sync')
+
+    assert code == status
+    assert body == error_body(status, errors)
+
+
+def test_run_sync_response_over_lambda_limit():
+    rows = [[i, 'x' * 1000, True, None] for i in range(7000)]
+    executor = FakeExecutor(ResultSet(RESULT.columns, rows))
+
+    status, headers, body = Client(executor=executor).request('POST', '/reports/sales/daily/sync')
+
+    assert status == 413
+    assert headers['X-Request-Id'] == 'gw-request-id'
+    assert body == error(413, 'Content Too Large')
 
 
 def test_run_sync_invalid_format(invoke):
@@ -232,7 +305,7 @@ def test_submit_async(invoke):
     ],
 )
 def test_submit_async_format_and_compression(query, expected):
-    service = mock.Mock(wraps=ExportService(make_registry()))
+    service = mock.Mock(wraps=ExportService(make_registry(), FakeExecutor()))
 
     status, _, _ = Client(service=service).request('POST', '/reports/customers/async', query)
 
