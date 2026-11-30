@@ -1,0 +1,3 @@
+{
+  "app": "uv run --extra cdk python app.py"
+}

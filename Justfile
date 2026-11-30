@@ -12,11 +12,11 @@ sync:
 
 # run code formatter
 format *args:
-    uv run isort ./src/ ./tests/ {{ args }}
+    uv run isort ./src/ ./tests/ ./examples/ {{ args }}
 
 # run code style checks
 check *args:
-    uv run ruff check --config ruff.toml {{ args }} ./src/ ./tests/
+    uv run ruff check --config ruff.toml {{ args }} ./src/ ./tests/ ./examples/
 
 # run unit tests
 test *args:

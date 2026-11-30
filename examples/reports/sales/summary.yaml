@@ -1,0 +1,44 @@
+# Both modes, restricted audience, dedicated warehouse and session parameters.
+description: Aggregated sales for a period
+modes:
+  - sync
+  - async
+audience:
+  - acme
+  - globex
+parameters:
+  type: object
+  required:
+    - start_date
+    - end_date
+  additionalProperties: false
+  properties:
+    start_date:
+      type: string
+      format: date
+      description: Start of the period, inclusive
+    end_date:
+      type: string
+      format: date
+      description: End of the period, exclusive
+    region:
+      type: string
+      enum: [ US, EU, APAC ]
+      description: Optional region filter
+snowflake:
+  warehouse: EXPORT_LARGE_WH
+  timeout: 1800
+  session:
+    TIMEZONE: UTC
+  query: |
+    SELECT
+      order_id,
+      amount,
+      sale_date
+    FROM dwh.sales
+    WHERE tenant_id = {{ bind_context('tenant_id') }}
+      AND sale_date >= {{ bind('start_date') }}
+      AND sale_date < {{ bind('end_date') }}
+    {% if region is defined %}
+      AND region = {{ bind('region') }}
+    {% endif %}

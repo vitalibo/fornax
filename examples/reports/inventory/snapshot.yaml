@@ -1,0 +1,11 @@
+# Async only, no parameters, per-tenant schema and role isolation.
+description: Full inventory snapshot
+modes:
+  - async
+snowflake:
+  role: "TENANT_{{ tenant_id }}_READER"
+  schema: "TENANT_{{ tenant_id }}"
+  timeout: 7200
+  query: |
+    SELECT sku, warehouse_code, quantity, updated_at::TIMESTAMP_NTZ AS updated_at
+    FROM inventory

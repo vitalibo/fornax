@@ -1,0 +1,6 @@
+# Minimal definition: top-level path, all defaults (both modes, every tenant).
+snowflake:
+  query: |
+    SELECT customer_id, name, created_at
+    FROM dwh.customers
+    WHERE tenant_id = {{ bind_context('tenant_id') }}

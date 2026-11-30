@@ -57,6 +57,9 @@ ignore = [
     "PT011", # pytest-raises-too-broad
     "D102", # undocumented-public-method
 ]
+"examples/**" = [
+    "INP001", # implicit-namespace-package
+]
 "**/conftest.py" = [
     "INP001", # implicit-namespace-package
 ]

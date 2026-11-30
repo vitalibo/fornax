@@ -1,0 +1,30 @@
+# Sync only, list parameter rendered via bind_list() into IN (...).
+description: Daily sales totals for selected regions
+modes:
+  - sync
+parameters:
+  type: object
+  required:
+    - day
+    - regions
+  additionalProperties: false
+  properties:
+    day:
+      type: string
+      format: date
+    regions:
+      type: array
+      minItems: 1
+      uniqueItems: true
+      items:
+        type: string
+        enum: [ US, EU, APAC ]
+snowflake:
+  query: |
+    SELECT region, SUM(amount) AS total
+    FROM dwh.sales
+    WHERE tenant_id = {{ bind_context('tenant_id') }}
+      AND sale_date = {{ bind('day') }}
+      AND region IN ({{ bind_list('regions') }})
+    GROUP BY region
+    ORDER BY region
