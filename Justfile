@@ -8,7 +8,7 @@ lock:
 
 # install dependencies
 sync:
-    uv sync --locked --dev
+    uv sync --locked --dev --all-extras
 
 # run code formatter
 format *args:
