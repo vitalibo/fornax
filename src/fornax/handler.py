@@ -19,7 +19,7 @@ from aws_lambda_powertools.utilities.data_classes import APIGatewayProxyEvent
 
 from fornax.models import API_VERSION, TENANT_ID_PATTERN, AsyncFormat, Compression, Report, Run, SyncFormat
 from fornax.reports import ReportRegistry
-from fornax.service import ExportService, ReportNotFoundError
+from fornax.service import ExportService, InvalidParametersError, ReportNotFoundError
 
 REQUEST_ID_HEADER = 'X-Request-Id'
 RETRY_AFTER_SECONDS = 10
@@ -81,6 +81,10 @@ def create_app(
     @app.exception_handler(ApiError)
     def api_error(exc: ApiError) -> Response:
         return _error(app, exc)
+
+    @app.exception_handler(InvalidParametersError)
+    def invalid_parameters(exc: InvalidParametersError) -> Response:
+        return _error(app, ApiError(HTTPStatus.BAD_REQUEST, exc.errors))
 
     @app.exception_handler(ReportNotFoundError)
     def report_not_found(_: ReportNotFoundError) -> Response:

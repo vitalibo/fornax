@@ -17,7 +17,10 @@ def make_registry():
         Report.model_validate({'path': path, 'snowflake': {'query': 'SELECT 1'}} | extra)
         for path, extra in [
             ('customers', {}),
-            ('sales/summary', {'description': 'Sales', 'parameters': {'type': 'object'}, 'audience': ['acme']}),
+            (
+                'sales/summary',
+                {'description': 'Sales', 'parameters': {'type': 'object', 'required': ['day']}, 'audience': ['acme']},
+            ),
             ('sales/daily', {'modes': ['sync']}),
             ('inventory/snapshot', {'modes': ['async']}),
             ('secret', {'audience': ['globex']}),
@@ -126,7 +129,7 @@ def test_describe_report(invoke):
         'path': 'sales/summary',
         'description': 'Sales',
         'modes': ['sync', 'async'],
-        'parameters': {'type': 'object'},
+        'parameters': {'type': 'object', 'required': ['day']},
     }
 
 
@@ -290,3 +293,14 @@ def test_unexpected_error():
 
     assert status == 500
     assert body == error(500, 'Internal Server Error')
+
+
+def test_invalid_parameters(invoke):
+    status, _, body = invoke('POST', '/reports/sales/summary/sync', body='{"limit": 1}')
+
+    assert status == 400
+    assert body == error(
+        400,
+        'Bad Request',
+        {'body.day': {'details': [{'type': 'required', 'msg': "'day' is a required property"}], 'original': None}},
+    )

@@ -9,6 +9,8 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from pydantic.alias_generators import to_camel
 
+from fornax.validator import check_schema
+
 API_VERSION = 'v1'
 TENANT_ID_PATTERN = r'^[a-zA-Z0-9_-]{1,64}$'
 REPORT_PATH_SEGMENT_PATTERN = r'^[a-zA-Z0-9_-]+$'
@@ -57,6 +59,12 @@ class Report(_Model):
                 raise ValueError(f'invalid path segment {segment!r}, expected {REPORT_PATH_SEGMENT_PATTERN}')
             if segment in RESERVED_PATH_SEGMENTS:
                 raise ValueError(f'path segment {segment!r} is reserved')
+        return value
+
+    @field_validator('parameters')
+    @classmethod
+    def _validate_parameters(cls, value: dict[str, Any]) -> dict[str, Any]:
+        check_schema(value)
         return value
 
     @field_validator('modes', 'audience')

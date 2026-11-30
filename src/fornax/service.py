@@ -10,10 +10,19 @@ from uuid import UUID, uuid7
 
 from fornax.models import AsyncFormat, Compression, Mode, Report, Run, RunStatus, SyncFormat
 from fornax.reports import ReportRegistry
+from fornax.validator import JsonSchemaValidator
 
 
 class ReportNotFoundError(Exception):
     """The report or run does not exist, is not visible to the tenant, or the mode is disabled."""
+
+
+class InvalidParametersError(Exception):
+    """The request body does not match the report's `parameters` schema; `errors` are keyed by `body.<path>`."""
+
+    def __init__(self, errors: dict[str, Any]) -> None:
+        super().__init__('Invalid report parameters')
+        self.errors = errors
 
 
 @dataclass(frozen=True)
@@ -27,6 +36,7 @@ class ExportService:
     def __init__(self, registry: ReportRegistry, clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
         self._registry = registry
         self._clock = clock
+        self._validators = {report.path: JsonSchemaValidator(report.parameters) for report in registry}
 
     def list_reports(self, tenant_id: str, limit: int, after: str | None = None) -> ReportPage:
         visible = [r for r in self._registry if r.is_visible_to(tenant_id) and (after is None or r.path > after)]
@@ -40,15 +50,15 @@ class ExportService:
         return report
 
     def run_sync(self, tenant_id: str, path: str, fmt: SyncFormat, parameters: dict[str, Any]) -> list[dict[str, Any]]:
-        self.get_report(tenant_id, path, Mode.SYNC)
-        del fmt, parameters  # stub: used once Snowflake is wired
+        self._validate(self.get_report(tenant_id, path, Mode.SYNC), parameters)
+        del fmt  # stub: used once Snowflake is wired
         return []
 
     def submit_async(
         self, tenant_id: str, path: str, fmt: AsyncFormat, compression: Compression, parameters: dict[str, Any]
     ) -> Run:
-        self.get_report(tenant_id, path, Mode.ASYNC)
-        del fmt, compression, parameters  # stub: used once Snowflake is wired
+        self._validate(self.get_report(tenant_id, path, Mode.ASYNC), parameters)
+        del fmt, compression  # stub: used once Snowflake is wired
         return Run(run_id=uuid7(), status=RunStatus.SUBMITTED, created_at=self._now())
 
     def get_run(self, tenant_id: str, path: str, run_id: UUID) -> Run:
@@ -60,6 +70,11 @@ class ExportService:
         self.get_report(tenant_id, path, Mode.ASYNC)
         # stub: no Snowflake/DynamoDB yet, every run is cancelled successfully
         return Run(run_id=run_id, status=RunStatus.CANCELLED, created_at=_created_at(run_id), finished_at=self._now())
+
+    def _validate(self, report: Report, parameters: dict[str, Any]) -> None:
+        errors = self._validators[report.path].validate(parameters)
+        if errors:
+            raise InvalidParametersError(errors)
 
     def _now(self) -> datetime:
         return self._clock().replace(microsecond=0)

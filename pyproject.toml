@@ -9,6 +9,7 @@ authors = [
 ]
 dependencies = [
     "aws-lambda-powertools>=3.41.0",
+    "jsonschema>=4.26.0",
     "pydantic>=2.14.4",
     "pyyaml>=6.0.4",
 ]

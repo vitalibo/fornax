@@ -72,6 +72,9 @@ def test_report_invalid_path(path, message):
         ({'snowflake': {'query': 'SELECT 1', 'timeout': 0}}, 'greater than 0'),
         ({'snowflake': {'query': 'SELECT 1', 'extra': 1}}, 'Extra inputs are not permitted'),
         ({'snowflake': None}, 'valid dictionary'),
+        ({'parameters': {'type': 'objec'}}, 'invalid JSON Schema at type'),
+        ({'parameters': {'type': 'array'}}, 'root type must be "object"'),
+        ({'parameters': {'properties': {'a': {'minLength': -1}}}}, 'invalid JSON Schema at properties/a/minLength'),
     ],
 )
 def test_report_invalid(overrides, message):

@@ -5,7 +5,7 @@ import pytest
 
 from fornax.models import AsyncFormat, Compression, Report, RunStatus, SyncFormat
 from fornax.reports import ReportRegistry
-from fornax.service import ExportService, ReportNotFoundError
+from fornax.service import ExportService, InvalidParametersError, ReportNotFoundError
 
 NOW = datetime(2026, 11, 30, 12, 0, 0, 123456, tzinfo=UTC)
 RUN_ID = UUID('019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a')
@@ -22,6 +22,7 @@ def service():
         report('b', audience=['globex']),
         report('c', modes=['sync']),
         report('d', modes=['async']),
+        report('s', parameters={'type': 'object', 'required': ['day'], 'properties': {'day': {'type': 'string'}}}),
         report('e', audience=['acme', 'globex']),
     ])
     return ExportService(registry, clock=lambda: NOW)
@@ -30,11 +31,12 @@ def service():
 @pytest.mark.parametrize(
     ('limit', 'after', 'paths', 'last_path'),
     [
-        (50, None, ['a', 'c', 'd', 'e'], None),
+        (50, None, ['a', 'c', 'd', 'e', 's'], None),
         (2, None, ['a', 'c'], 'c'),
-        (2, 'c', ['d', 'e'], None),
-        (4, None, ['a', 'c', 'd', 'e'], None),
-        (2, 'e', [], None),
+        (2, 'c', ['d', 'e'], 'e'),
+        (5, None, ['a', 'c', 'd', 'e', 's'], None),
+        (2, 'e', ['s'], None),
+        (2, 's', [], None),
         (2, 'b', ['c', 'd'], 'd'),
     ],
 )
@@ -99,3 +101,19 @@ def test_cancel_run_stub(service):
 def test_run_of_hidden_report(service, method):
     with pytest.raises(ReportNotFoundError):
         getattr(service, method)('acme', 'b', RUN_ID)
+
+
+@pytest.mark.parametrize('method', ['run_sync', 'submit_async'])
+def test_invalid_parameters(service, method):
+    output = (SyncFormat.JSON,) if method == 'run_sync' else (AsyncFormat.CSV, Compression.GZIP)
+
+    with pytest.raises(InvalidParametersError) as e:
+        getattr(service, method)('acme', 's', *output, {'day': 1})
+
+    assert e.value.errors == {
+        'body.day': {'details': [{'type': 'type', 'msg': "1 is not of type 'string'"}], 'original': 1},
+    }
+
+
+def test_valid_parameters(service):
+    assert service.run_sync('acme', 's', SyncFormat.JSON, {'day': '2026-01-01'}) == []
