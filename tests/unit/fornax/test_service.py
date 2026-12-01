@@ -1,4 +1,5 @@
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
@@ -6,8 +7,9 @@ import pytest
 from fornax.models import AsyncFormat, Compression, Report, RunStatus
 from fornax.renderer import Binding
 from fornax.reports import ReportRegistry
-from fornax.service import ExportService, InvalidParametersError, ReportNotFoundError
-from tests.unit.fornax.fakes import FakeExecutor
+from fornax.runs import RunRecord
+from fornax.service import ExportService, InvalidParametersError, ReportNotFoundError, RunConflictError
+from tests.unit.fornax.fakes import FakeExecutor, FakeRunRepository
 
 NOW = datetime(2026, 11, 30, 12, 0, 0, 123456, tzinfo=UTC)
 RUN_ID = UUID('019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a')
@@ -23,7 +25,12 @@ def executor():
 
 
 @pytest.fixture
-def service(executor):
+def runs():
+    return FakeRunRepository()
+
+
+@pytest.fixture
+def service(executor, runs):
     registry = ReportRegistry([
         report('a'),
         report('b', audience=['globex']),
@@ -32,7 +39,7 @@ def service(executor):
         report('s', parameters={'type': 'object', 'required': ['day'], 'properties': {'day': {'type': 'string'}}}),
         report('e', audience=['acme', 'globex']),
     ])
-    return ExportService(registry, executor, clock=lambda: NOW)
+    return ExportService(registry, executor, runs, clock=lambda: NOW)
 
 
 @pytest.mark.parametrize(
@@ -79,7 +86,7 @@ def test_run_sync(service, executor):
 def test_run_sync_uses_shorter_report_timeout(executor):
     registry = ReportRegistry([report('a', snowflake={'query': 'SELECT 1', 'timeout': 5})])
 
-    ExportService(registry, executor).run_sync('acme', 'a', {})
+    ExportService(registry, executor, FakeRunRepository()).run_sync('acme', 'a', {})
 
     assert executor.calls[0][1] == 5
 
@@ -90,41 +97,111 @@ def test_run_sync_disabled_mode(service, executor):
     assert not executor.calls
 
 
-def test_submit_async_stub(service):
+def stored_run(status=RunStatus.SUBMITTED, **changes):
+    created = datetime(2026, 11, 30, 11, tzinfo=UTC)
+    defaults = {'updated_at': created, 'expires_at': created + timedelta(days=7)}
+    return RunRecord('acme', 'd', RUN_ID, status, created_at=created, **defaults | changes)
+
+
+def test_submit_async_stores_run(service, runs):
     run = service.submit_async('acme', 'd', AsyncFormat.CSV, Compression.GZIP, {})
 
     assert run.run_id.version == 7
-    assert run.status is RunStatus.SUBMITTED
-    assert run.created_at == datetime(2026, 11, 30, 12, tzinfo=UTC)
+    assert run.to_response() == {
+        'runId': str(run.run_id),
+        'status': 'SUBMITTED',
+        'createdAt': '2026-11-30T12:00:00Z',
+    }
+    assert runs.get('acme', 'd', run.run_id) == RunRecord(
+        tenant_id='acme',
+        report_path='d',
+        run_id=run.run_id,
+        status=RunStatus.SUBMITTED,
+        created_at=datetime(2026, 11, 30, 12, tzinfo=UTC),
+        updated_at=datetime(2026, 11, 30, 12, tzinfo=UTC),
+        expires_at=datetime(2026, 12, 7, 12, tzinfo=UTC),
+    )
 
 
-def test_submit_async_disabled_mode(service):
+def test_submit_async_disabled_mode(service, runs):
     with pytest.raises(ReportNotFoundError):
         service.submit_async('acme', 'c', AsyncFormat.CSV, Compression.GZIP, {})
+    assert not runs.runs
 
 
-def test_get_run_stub(service):
-    run = service.get_run('acme', 'd', RUN_ID)
+def test_get_run(service, runs):
+    runs.create(stored_run(RunStatus.RUNNING))
 
-    assert run.to_response() == {
+    assert service.get_run('acme', 'd', RUN_ID).to_response() == {
         'runId': str(RUN_ID),
         'status': 'RUNNING',
-        'createdAt': '2025-11-27T01:36:37Z',
-        'updatedAt': '2026-11-30T12:00:00Z',
+        'createdAt': '2026-11-30T11:00:00Z',
+        'updatedAt': '2026-11-30T11:00:00Z',
     }
 
 
-def test_cancel_run_stub(service):
+@pytest.mark.parametrize(
+    ('lookup', 'run'),
+    [
+        (('acme', 'd'), None),
+        (('globex', 'd'), stored_run()),
+        (('acme', 'a'), stored_run()),
+        (('acme', 'd'), stored_run(expires_at=NOW.replace(microsecond=0))),
+        (('acme', 'c'), replace(stored_run(), report_path='c')),
+    ],
+)
+@pytest.mark.parametrize('method', ['get_run', 'cancel_run'])
+def test_run_not_found(service, runs, method, lookup, run):
+    if run is not None:
+        runs.create(run)
+
+    with pytest.raises(ReportNotFoundError):
+        getattr(service, method)(*lookup, RUN_ID)
+
+
+@pytest.mark.parametrize('status', [RunStatus.SUBMITTED, RunStatus.RUNNING])
+def test_cancel_run(service, runs, status):
+    runs.create(stored_run(status))
+
     run = service.cancel_run('acme', 'd', RUN_ID)
 
-    assert run.status is RunStatus.CANCELLED
-    assert run.finished_at == datetime(2026, 11, 30, 12, tzinfo=UTC)
+    assert run.to_response() == {
+        'runId': str(RUN_ID),
+        'status': 'CANCELLED',
+        'createdAt': '2026-11-30T11:00:00Z',
+        'finishedAt': '2026-11-30T12:00:00Z',
+    }
+    assert runs.get('acme', 'd', RUN_ID) == stored_run(
+        RunStatus.CANCELLED,
+        updated_at=datetime(2026, 11, 30, 12, tzinfo=UTC),
+        finished_at=datetime(2026, 11, 30, 12, tzinfo=UTC),
+        version=2,
+    )
 
 
-@pytest.mark.parametrize('method', ['get_run', 'cancel_run'])
-def test_run_of_hidden_report(service, method):
-    with pytest.raises(ReportNotFoundError):
-        getattr(service, method)('acme', 'b', RUN_ID)
+@pytest.mark.parametrize('status', [s for s in RunStatus if s.is_terminal])
+def test_cancel_terminal_run(service, runs, status):
+    runs.create(stored_run(status, finished_at=NOW))
+
+    with pytest.raises(RunConflictError):
+        service.cancel_run('acme', 'd', RUN_ID)
+    assert runs.get('acme', 'd', RUN_ID).status is status
+
+
+def test_cancel_run_retries_concurrent_update(service, runs):
+    runs.create(stored_run())
+    runs.conflicts = 2
+
+    assert service.cancel_run('acme', 'd', RUN_ID).status is RunStatus.CANCELLED
+
+
+def test_cancel_run_gives_up_after_three_attempts(service, runs):
+    runs.create(stored_run())
+    runs.conflicts = 3
+
+    with pytest.raises(RunConflictError):
+        service.cancel_run('acme', 'd', RUN_ID)
+    assert runs.get('acme', 'd', RUN_ID).status is RunStatus.SUBMITTED
 
 
 @pytest.mark.parametrize('method', ['run_sync', 'submit_async'])

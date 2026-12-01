@@ -17,7 +17,7 @@ from fornax.snowflake import (
     StatementFailedError,
     StatementTimeoutError,
 )
-from tests.unit.fornax.fakes import FakeExecutor
+from tests.unit.fornax.fakes import FakeExecutor, FakeRunRepository
 
 RUN_ID = '019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a'
 
@@ -42,7 +42,8 @@ class Client:
     def __init__(self, tenant='acme', service=None, executor=None):
         registry = make_registry()
         self.executor = executor or FakeExecutor()
-        self.app = create_app(registry, service or ExportService(registry, self.executor))
+        self.runs = FakeRunRepository()
+        self.app = create_app(registry, service or ExportService(registry, self.executor, self.runs))
         self.tenant = tenant
 
     def request(self, method, path, query=None, body=None, headers=None):
@@ -305,7 +306,7 @@ def test_submit_async(invoke):
     ],
 )
 def test_submit_async_format_and_compression(query, expected):
-    service = mock.Mock(wraps=ExportService(make_registry(), FakeExecutor()))
+    service = mock.Mock(wraps=ExportService(make_registry(), FakeExecutor(), FakeRunRepository()))
 
     status, _, _ = Client(service=service).request('POST', '/reports/customers/async', query)
 
@@ -335,21 +336,47 @@ def test_submit_async_unsupported_compression(invoke):
 
 
 def test_get_run(invoke):
-    status, headers, body = invoke('GET', f'/reports/customers/async/{RUN_ID}')
+    _, _, submitted = invoke('POST', '/reports/customers/async')
+
+    status, headers, body = invoke('GET', f'/reports/customers/async/{submitted["runId"]}')
 
     assert status == 200
     assert headers['Retry-After'] == '10'
-    assert body['runId'] == RUN_ID
-    assert body['status'] == 'RUNNING'
+    assert body == submitted | {'updatedAt': submitted['createdAt']}
+
+
+def test_get_unknown_run(invoke):
+    status, _, body = invoke('GET', f'/reports/customers/async/{RUN_ID}')
+
+    assert (status, body) == (404, error_body(404))
+
+
+def test_get_run_of_another_tenant():
+    _, _, submitted = Client('acme').request('POST', '/reports/customers/async')
+
+    status, _, _ = Client('globex').request('GET', f'/reports/customers/async/{submitted["runId"]}')
+
+    assert status == 404
 
 
 def test_cancel_run(invoke):
-    status, headers, body = invoke('DELETE', f'/reports/inventory/snapshot/async/{RUN_ID}')
+    _, _, submitted = invoke('POST', '/reports/inventory/snapshot/async')
+
+    status, headers, body = invoke('DELETE', f'/reports/inventory/snapshot/async/{submitted["runId"]}')
 
     assert status == 200
     assert 'Retry-After' not in headers
     assert body['status'] == 'CANCELLED'
     assert set(body) == {'runId', 'status', 'createdAt', 'finishedAt'}
+
+
+def test_cancel_terminal_run(invoke):
+    _, _, submitted = invoke('POST', '/reports/inventory/snapshot/async')
+    invoke('DELETE', f'/reports/inventory/snapshot/async/{submitted["runId"]}')
+
+    status, _, body = invoke('DELETE', f'/reports/inventory/snapshot/async/{submitted["runId"]}')
+
+    assert (status, body) == (409, error_body(409))
 
 
 def test_stage_prefix_is_stripped(invoke):

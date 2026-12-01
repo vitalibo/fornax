@@ -1,9 +1,9 @@
-"""Business logic behind the API; `/sync` runs on Snowflake, async runs are still stubbed (no DynamoDB yet)."""
+"""Business logic behind the API; `/sync` runs on Snowflake, async runs are stored but not yet submitted."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid7
@@ -11,6 +11,7 @@ from uuid import UUID, uuid7
 from fornax.models import AsyncFormat, Compression, Mode, Report, Run, RunStatus
 from fornax.renderer import QueryRenderer
 from fornax.reports import ReportRegistry
+from fornax.runs import RUN_RETENTION, RunRecord, RunRepository, RunWriteConflictError
 from fornax.snowflake import ResultSet, StatementExecutor
 from fornax.validator import JsonSchemaValidator
 
@@ -18,10 +19,16 @@ SYNC_TIMEOUT = 27
 """Seconds; keeps `/sync` statements under the 29 s API Gateway integration timeout."""
 MAX_SYNC_RESULT_BYTES = 6 * 1024 * 1024
 """Lambda's synchronous response payload limit."""
+CANCEL_ATTEMPTS = 3
+"""Optimistic-locking attempts for `DELETE` before giving up with a conflict."""
 
 
 class ReportNotFoundError(Exception):
     """The report or run does not exist, is not visible to the tenant, or the mode is disabled."""
+
+
+class RunConflictError(Exception):
+    """The run is already terminal (or keeps changing concurrently) and cannot be cancelled."""
 
 
 class InvalidParametersError(Exception):
@@ -44,10 +51,12 @@ class ExportService:
         self,
         registry: ReportRegistry,
         executor: StatementExecutor,
+        runs: RunRepository,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._registry = registry
         self._executor = executor
+        self._runs = runs
         self._clock = clock
         self._validators = {report.path: JsonSchemaValidator(report.parameters) for report in registry}
         self._renderers = {report.path: QueryRenderer(report.snowflake) for report in registry}
@@ -74,18 +83,47 @@ class ExportService:
         self, tenant_id: str, path: str, fmt: AsyncFormat, compression: Compression, parameters: dict[str, Any]
     ) -> Run:
         self._validate(self.get_report(tenant_id, path, Mode.ASYNC), parameters)
-        del fmt, compression  # stub: used once Snowflake is wired
-        return Run(run_id=uuid7(), status=RunStatus.SUBMITTED, created_at=self._now())
+        del fmt, compression  # stub: used once COPY INTO is submitted to Snowflake
+        now = self._now()
+        run = RunRecord(
+            tenant_id=tenant_id,
+            report_path=path,
+            run_id=uuid7(),
+            status=RunStatus.SUBMITTED,
+            created_at=now,
+            updated_at=now,
+            expires_at=now + RUN_RETENTION,
+        )
+        self._runs.create(run)
+        return run.to_run().model_copy(update={'updated_at': None})  # the submission response has no updatedAt
 
     def get_run(self, tenant_id: str, path: str, run_id: UUID) -> Run:
-        self.get_report(tenant_id, path, Mode.ASYNC)
-        # stub: no DynamoDB yet, every run is reported as RUNNING
-        return Run(run_id=run_id, status=RunStatus.RUNNING, created_at=_created_at(run_id), updated_at=self._now())
+        # stub: the status is not refreshed from Snowflake yet
+        return self._find_run(tenant_id, path, run_id).to_run()
 
     def cancel_run(self, tenant_id: str, path: str, run_id: UUID) -> Run:
+        for _ in range(CANCEL_ATTEMPTS):
+            run = self._find_run(tenant_id, path, run_id)
+            if run.status.is_terminal:
+                raise RunConflictError(run_id)
+            now = self._now()
+            # stub: the statement is not cancelled in Snowflake yet
+            try:
+                return self._runs.update(
+                    replace(run, status=RunStatus.CANCELLED, updated_at=now, finished_at=now)
+                ).to_run()
+            except RunWriteConflictError:
+                continue
+        raise RunConflictError(run_id)
+
+    def _find_run(self, tenant_id: str, path: str, run_id: UUID) -> RunRecord:
+        """The run of a visible async report; DynamoDB TTL deletion lags, so expiry is checked here too."""
+
         self.get_report(tenant_id, path, Mode.ASYNC)
-        # stub: no Snowflake/DynamoDB yet, every run is cancelled successfully
-        return Run(run_id=run_id, status=RunStatus.CANCELLED, created_at=_created_at(run_id), finished_at=self._now())
+        run = self._runs.get(tenant_id, path, run_id)
+        if run is None or run.expires_at <= self._now():
+            raise ReportNotFoundError(path)
+        return run
 
     def _validate(self, report: Report, parameters: dict[str, Any]) -> None:
         errors = self._validators[report.path].validate(parameters)
@@ -94,9 +132,3 @@ class ExportService:
 
     def _now(self) -> datetime:
         return self._clock().replace(microsecond=0)
-
-
-def _created_at(run_id: UUID) -> datetime:
-    """UUID v7 embeds the creation time (ms since epoch in the top 48 bits)."""
-
-    return datetime.fromtimestamp((run_id.int >> 80) / 1000, UTC).replace(microsecond=0)

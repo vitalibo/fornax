@@ -54,7 +54,7 @@ Key principles:
 | Component                       | Role                                                                                                                                                                                                                     |
 |---------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **API Gateway** (`SpecRestApi`) | Regional REST API with an OpenAPI 3.0 definition generated from the reports on `cdk synth` (explicit routes per report and mode), Cognito JWT, throttling, Gateway Responses.                                            |
-| **Lambda** (Python 3.15, arm64) | AWS Lambda Powertools (`APIGatewayRestResolver`). Loads YAML reports on cold start, checks `tenant_id` and access, validates parameters, renders SQL, works with the Snowflake SQL API, DynamoDB, and S3 presigned URLs. |
+| **Lambda** (Python 3.14, arm64) | AWS Lambda Powertools (`APIGatewayRestResolver`). Loads YAML reports on cold start, checks `tenant_id` and access, validates parameters, renders SQL, works with the Snowflake SQL API, DynamoDB, and S3 presigned URLs. |
 | **Snowflake SQL API**           | Executes synchronous `SELECT` and asynchronous `COPY INTO`. Authentication — Key-Pair JWT.                                                                                                                               |
 | **Secrets Manager**             | Private key (key-pair) for Lambda authentication to Snowflake.                                                                                                                                                           |
 | **DynamoDB**                    | State of async runs (isolated per tenant).                                                                                                                                                                               |
@@ -74,7 +74,7 @@ DynamoDB is required for `/async` for two reasons: the export path `.../{runId}/
 | `expiresAt` | Number (TTL) | Auto-deletion after 7 days                                               |
 | `version`   | Number       | Optimistic locking ([section 5](#concurrent-updates-optimistic-locking)) |
 
-Other item attributes: `status`, `statementHandle`, the list of S3 files with their sizes and row counts, `createdAt`, `updatedAt`, `finishedAt`, `errors`.
+Other item attributes: `status`, `statementHandle`, `files` (list of `{name, size, rows}` maps), `createdAt`, `updatedAt`, `finishedAt` (ISO 8601 UTC strings), `errors` (JSON string). Optional attributes are only ever added, never cleared. Reads are strongly consistent; since TTL deletion lags, the Lambda also treats items with `expiresAt` in the past as missing.
 
 ### Package Structure
 
@@ -591,11 +591,11 @@ FornaxApi(
 
 | Resource        | Configuration                                                                                                                                                                                                 |
 |-----------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| DynamoDB `Runs` | On-demand, `pk` / `runId` / TTL `expiresAt`                                                                                                                                                                   |
+| DynamoDB `Runs` | On-demand, `pk` / `runId` / TTL `expiresAt`, deleted with the stack (state lives 7 days)                                                                                                                      |
 | S3 `Exports`    | Block public access, SSE-S3, TLS-only, 10-day lifecycle, incomplete multipart uploads — 1 day                                                                                                                 |
 | IAM / Snowflake | IAM role for the Snowflake Storage Integration with write access to `Exports`                                                                                                                                 |
 | Secrets Manager | Secret with the private key (key-pair) for the Snowflake SQL API: a PEM string, or JSON `{"private_key": "<PEM or its base64 body>", "private_key_passphrase": "..."}`. Read lazily on the first `/sync` request                  |
-| Lambda `Api`    | Python 3.15, arm64, 512 MB, 30 s timeout, 1-month log retention, YAML reports packaged with the code; permissions: R/W `Runs`, Read `Exports`, Read secret                                                    |
+| Lambda `Api`    | Python 3.14, arm64, 512 MB, 30 s timeout, 1-month log retention, YAML reports packaged with the code; permissions: `GetItem`/`PutItem`/`UpdateItem` on `Runs`, Read `Exports`, Read secret                                                    |
 | API Gateway     | `SpecRestApi` (regional, OpenAPI 3.0 on `cdk synth`, 1 CFN resource, 1 wildcard invoke permission `/*/*/*`), Cognito JWT, throttling 10 rps / burst 20, Gateway Responses `401`/`403`/`404`/`429`/`504`/`5xx` |
 
 For `prod`, the table and bucket use the `RETAIN` policy; for other stages they are deleted with the stack.

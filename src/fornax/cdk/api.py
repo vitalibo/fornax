@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from aws_cdk import Duration, Stack
+from aws_cdk import Duration, RemovalPolicy, Stack
 from aws_cdk import aws_apigateway as apigw
+from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
@@ -15,6 +16,7 @@ from fornax.cdk.snowflake import SnowflakeConfig
 from fornax.handler import REPORTS_DIR_ENV
 from fornax.models import API_VERSION
 from fornax.reports import ReportRegistry
+from fornax.runs import RUNS_TABLE_ENV
 
 LAMBDA_HANDLER = 'fornax.handler.lambda_handler'
 THROTTLING_RATE_LIMIT = 10
@@ -36,6 +38,17 @@ class FornaxApi(Construct):
 
         self.registry = ReportRegistry.from_directory(reports_dir)
 
+        # Async run state; items live for 7 days (TTL), so nothing worth retaining on stack deletion.
+        self.runs_table = dynamodb.TableV2(
+            self,
+            'Runs',
+            partition_key=dynamodb.Attribute(name='pk', type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name='runId', type=dynamodb.AttributeType.STRING),
+            billing=dynamodb.Billing.on_demand(),
+            time_to_live_attribute='expiresAt',
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
         self.function = lambda_.Function(
             self,
             'Function',
@@ -45,11 +58,16 @@ class FornaxApi(Construct):
             code=lambda_code(Path(reports_dir)),
             memory_size=512,
             timeout=Duration.seconds(30),
-            environment={REPORTS_DIR_ENV: PACKAGED_REPORTS_DIR, **snowflake.to_settings().to_env()},
+            environment={
+                REPORTS_DIR_ENV: PACKAGED_REPORTS_DIR,
+                RUNS_TABLE_ENV: self.runs_table.table_name,
+                **snowflake.to_settings().to_env(),
+            },
             log_group=logs.LogGroup(self, 'FunctionLogs', retention=logs.RetentionDays.ONE_MONTH),
         )
 
         snowflake.private_key_secret.grant_read(self.function)
+        self.runs_table.grant(self.function, 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem')
 
         integration_uri = (
             f'arn:{Stack.of(self).partition}:apigateway:{Stack.of(self).region}'

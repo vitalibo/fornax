@@ -1,3 +1,6 @@
+from dataclasses import replace
+
+from fornax.runs import RunWriteConflictError
 from fornax.snowflake import Column, ResultSet
 
 
@@ -14,3 +17,30 @@ class FakeExecutor:
         if self.error is not None:
             raise self.error
         return self.result
+
+
+class FakeRunRepository:
+    """In-memory `RunRepository` with the same conditional-write semantics as the DynamoDB adapter."""
+
+    def __init__(self, *runs):
+        self.runs = {(r.tenant_id, r.report_path, r.run_id): r for r in runs}
+        self.conflicts = 0
+        """Number of upcoming `update` calls to reject as if another writer got there first."""
+
+    def create(self, run):
+        key = (run.tenant_id, run.report_path, run.run_id)
+        if key in self.runs:
+            raise RunWriteConflictError(run.run_id)
+        self.runs[key] = run
+
+    def get(self, tenant_id, report_path, run_id):
+        return self.runs.get((tenant_id, report_path, run_id))
+
+    def update(self, run):
+        key = (run.tenant_id, run.report_path, run.run_id)
+        stored = self.runs.get(key)
+        if self.conflicts or stored is None or stored.version != run.version or stored.status.is_terminal:
+            self.conflicts = max(self.conflicts - 1, 0)
+            raise RunWriteConflictError(run.run_id)
+        self.runs[key] = replace(run, version=run.version + 1)
+        return self.runs[key]

@@ -37,6 +37,7 @@ def test_lambda_function(template):
                 'FORNAX_SNOWFLAKE_ACCOUNT': 'myorg-myaccount',
                 'FORNAX_SNOWFLAKE_USER': 'FORNAX_SVC',
                 'FORNAX_SNOWFLAKE_PRIVATE_KEY_SECRET_ARN': {'Ref': Match.string_like_regexp('^Key')},
+                'FORNAX_RUNS_TABLE': Match.any_value(),
             },
         },
     })
@@ -102,12 +103,43 @@ def test_snowflake_context_settings():
 def test_lambda_can_read_private_key_secret(template):
     template.has_resource_properties('AWS::IAM::Policy', {
         'PolicyDocument': {
-            'Statement': [
+            'Statement': Match.array_with([
                 {
                     'Action': ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
                     'Effect': 'Allow',
                     'Resource': {'Ref': Match.string_like_regexp('^Key')},
                 },
-            ],
+            ]),
+        },
+    })
+
+
+def test_runs_table(template):
+    template.resource_count_is('AWS::DynamoDB::GlobalTable', 1)
+    template.has_resource('AWS::DynamoDB::GlobalTable', {
+        'DeletionPolicy': 'Delete',
+        'Properties': {
+            'KeySchema': [{'AttributeName': 'pk', 'KeyType': 'HASH'}, {'AttributeName': 'runId', 'KeyType': 'RANGE'}],
+            'BillingMode': 'PAY_PER_REQUEST',
+            'TimeToLiveSpecification': {'AttributeName': 'expiresAt', 'Enabled': True},
+        },
+    })
+    template.has_resource_properties('AWS::Lambda::Function', {
+        'Environment': {
+            'Variables': Match.object_like({'FORNAX_RUNS_TABLE': {'Ref': Match.string_like_regexp('^ApiRuns')}}),
+        },
+    })
+
+
+def test_lambda_can_only_read_and_write_runs(template):
+    template.has_resource_properties('AWS::IAM::Policy', {
+        'PolicyDocument': {
+            'Statement': Match.array_with([
+                {
+                    'Action': ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem'],
+                    'Effect': 'Allow',
+                    'Resource': {'Fn::GetAtt': [Match.string_like_regexp('^ApiRuns'), 'Arn']},
+                },
+            ]),
         },
     })

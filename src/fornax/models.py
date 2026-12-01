@@ -138,6 +138,7 @@ class Run(_Model):
     finished_at: datetime | None = None
     expires_at: datetime | None = None
     links: tuple[str, ...] | None = None
+    errors: dict[str, Any] | None = None
 
     def to_response(self) -> dict[str, Any]:
         return self.model_dump(mode='json', by_alias=True, exclude_none=True)

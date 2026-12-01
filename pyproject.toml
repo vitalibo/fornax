@@ -32,6 +32,7 @@ dev = [
     "isort==9.0.2",
     "setuptools==84.2.1",
     "boto3>=1.44.14",
+    "moto[dynamodb]==5.2.6",
 ]
 
 [tool.isort]
