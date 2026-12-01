@@ -11,6 +11,7 @@ from constructs import Construct
 
 from fornax.cdk.bundling import PACKAGED_REPORTS_DIR, lambda_code
 from fornax.cdk.openapi import build_openapi
+from fornax.cdk.snowflake import SnowflakeConfig
 from fornax.handler import REPORTS_DIR_ENV
 from fornax.models import API_VERSION
 from fornax.reports import ReportRegistry
@@ -29,6 +30,7 @@ class FornaxApi(Construct):
         construct_id: str,
         *,
         reports_dir: str | Path,
+        snowflake: SnowflakeConfig,
     ) -> None:
         super().__init__(scope, construct_id)
 
@@ -43,9 +45,11 @@ class FornaxApi(Construct):
             code=lambda_code(Path(reports_dir)),
             memory_size=512,
             timeout=Duration.seconds(30),
-            environment={REPORTS_DIR_ENV: PACKAGED_REPORTS_DIR},
+            environment={REPORTS_DIR_ENV: PACKAGED_REPORTS_DIR, **snowflake.to_settings().to_env()},
             log_group=logs.LogGroup(self, 'FunctionLogs', retention=logs.RetentionDays.ONE_MONTH),
         )
+
+        snowflake.private_key_secret.grant_read(self.function)
 
         integration_uri = (
             f'arn:{Stack.of(self).partition}:apigateway:{Stack.of(self).region}'

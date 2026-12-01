@@ -116,6 +116,20 @@ class SnowflakeSettings:
             schema=get('SCHEMA'),
         )
 
+    def to_env(self) -> dict[str, str]:
+        """Inverse of `from_env()`; unset optional settings are omitted."""
+
+        values = {
+            'ACCOUNT': self.account,
+            'USER': self.user,
+            'PRIVATE_KEY_SECRET_ARN': self.private_key_secret_arn,
+            'WAREHOUSE': self.warehouse,
+            'ROLE': self.role,
+            'DATABASE': self.database,
+            'SCHEMA': self.schema,
+        }
+        return {ENV_PREFIX + name: value for name, value in values.items() if value}
+
     @property
     def base_url(self) -> str:
         # Hostnames do not allow underscores: org_account -> org-account
@@ -123,24 +137,39 @@ class SnowflakeSettings:
 
 
 def load_private_key(secret: str) -> RSAPrivateKey:
-    """Secret is either a PEM private key or JSON `{"private_key": "<PEM>", "private_key_passphrase": "..."}`."""
+    """Load a PKCS#8 RSA key from a secret string.
+
+    The secret is a PEM key, or JSON `{"private_key": "...", "private_key_passphrase": "..."}` where `private_key`
+    is a PEM key or just its base64 body (no `-----BEGIN/END-----` lines), as many Snowflake tools store it.
+    """
 
     passphrase = None
-    if not secret.lstrip().startswith('-----BEGIN'):
+    if not _is_pem(secret):
         data = json.loads(secret)
         secret, passphrase = data['private_key'], data.get('private_key_passphrase')
-    key = serialization.load_pem_private_key(secret.encode(), password=passphrase.encode() if passphrase else None)
+    password = passphrase.encode() if passphrase else None
+    if _is_pem(secret):
+        key = serialization.load_pem_private_key(secret.encode(), password=password)
+    else:
+        key = serialization.load_der_private_key(base64.b64decode(''.join(secret.split())), password=password)
     if not isinstance(key, RSAPrivateKey):
         raise TypeError('Snowflake key-pair authentication requires an RSA private key')
     return key
+
+
+def _is_pem(value: str) -> bool:
+    return value.lstrip().startswith('-----BEGIN')
 
 
 def secrets_manager_key_loader(secret_arn: str) -> Callable[[], RSAPrivateKey]:
     def load() -> RSAPrivateKey:
         import boto3  # ruff: ignore[import-outside-top-level] - provided by the Lambda runtime, not packaged
 
-        secret = boto3.client('secretsmanager').get_secret_value(SecretId=secret_arn)['SecretString']
-        return load_private_key(secret)
+        try:
+            secret = boto3.client('secretsmanager').get_secret_value(SecretId=secret_arn)['SecretString']
+            return load_private_key(secret)
+        except Exception as e:  # any failure means the key is unusable
+            raise SnowflakeUnavailableError(f'cannot load the Snowflake private key from {secret_arn}: {e!r}') from e
 
     return load
 

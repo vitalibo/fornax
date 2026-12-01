@@ -160,7 +160,7 @@ snowflake:
 
 ### The `snowflake` Section
 
-Overrides the global `SnowflakeConfig`. The `warehouse`, `role`, `database`, `schema` fields and string values in `session` support `{{ tenant_id }}` interpolation (e.g. `schema: "TENANT_{{ tenant_id }}"`):
+Overrides the global `SnowflakeConfig`. The `warehouse`, `role`, `database`, `schema` fields and string values in `session` support `{{ tenant_id }}` interpolation (e.g. `schema: "TENANT_{{ tenant_id | upper }}"`). The SQL API treats these context values as case-sensitive, while unquoted Snowflake identifiers are stored upper-case, hence `| upper`:
 
 | Field                                        | Required | Default                                      | Purpose                                                                                                                             |
 |----------------------------------------------|----------|----------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------|
@@ -577,6 +577,7 @@ FornaxApi(
         user="export_svc",
         warehouse="EXPORT_WH",
         role="EXPORT_ROLE",
+        database="ANALYTICS",           # optional, as is schema
         private_key_secret=snowflake_secret,
         storage_integration="FORNAX_S3_INT",
         # filled in after the Storage Integration is created in Snowflake:
@@ -593,10 +594,12 @@ FornaxApi(
 | DynamoDB `Runs` | On-demand, `pk` / `runId` / TTL `expiresAt`                                                                                                                                                                   |
 | S3 `Exports`    | Block public access, SSE-S3, TLS-only, 10-day lifecycle, incomplete multipart uploads — 1 day                                                                                                                 |
 | IAM / Snowflake | IAM role for the Snowflake Storage Integration with write access to `Exports`                                                                                                                                 |
-| Secrets Manager | Secret with the private key (key-pair) for the Snowflake SQL API                                                                                                                                              |
+| Secrets Manager | Secret with the private key (key-pair) for the Snowflake SQL API: a PEM string, or JSON `{"private_key": "<PEM or its base64 body>", "private_key_passphrase": "..."}`. Read lazily on the first `/sync` request                  |
 | Lambda `Api`    | Python 3.15, arm64, 512 MB, 30 s timeout, 1-month log retention, YAML reports packaged with the code; permissions: R/W `Runs`, Read `Exports`, Read secret                                                    |
 | API Gateway     | `SpecRestApi` (regional, OpenAPI 3.0 on `cdk synth`, 1 CFN resource, 1 wildcard invoke permission `/*/*/*`), Cognito JWT, throttling 10 rps / burst 20, Gateway Responses `401`/`403`/`404`/`429`/`504`/`5xx` |
 
 For `prod`, the table and bucket use the `RETAIN` policy; for other stages they are deleted with the stack.
+
+`SnowflakeConfig` is passed to the Lambda as `FORNAX_SNOWFLAKE_*` environment variables (the secret by ARN). `account` is the identifier used in `https://<account>.snowflakecomputing.com` (`org-account`, or an account locator such as `xy12345.us-east-2`); `user`, `warehouse`, `role`, `database` and `schema` must be unquoted identifiers. A ready-to-run setup for the example reports (warehouses, roles, tables, service user with `RSA_PUBLIC_KEY`) is in `examples/snowflake/setup.sql`.
 
 **Snowflake Storage Integration setup:** `cdk deploy` emits `CfnOutput`s with `ExportsBucketUri`, `SnowflakeRoleArn`, and ready-to-run SQL (`CREATE STORAGE INTEGRATION` + `DESC STORAGE INTEGRATION`). The resulting `STORAGE_AWS_IAM_USER_ARN` and `STORAGE_AWS_EXTERNAL_ID` are passed to `SnowflakeConfig`, after which a second `cdk deploy` finalizes the Trust Policy (if they are known in advance, a single deploy is enough).

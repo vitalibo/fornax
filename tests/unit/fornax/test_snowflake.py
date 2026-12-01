@@ -1,4 +1,5 @@
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -27,6 +28,7 @@ from fornax.snowflake import (
     convert,
     load_private_key,
     public_key_fingerprint,
+    secrets_manager_key_loader,
 )
 
 REQUEST_ID = UUID('019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a')
@@ -125,6 +127,23 @@ def test_load_private_key_pem(private_key):
 
 def test_load_private_key_json_with_passphrase(private_key):
     secret = json.dumps({'private_key': pem(private_key, b'secret'), 'private_key_passphrase': 'secret'})
+
+    assert load_private_key(secret).private_numbers() == private_key.private_numbers()
+
+
+def base64_body(key, password=None):
+    return ''.join(line for line in pem(key, password).splitlines() if not line.startswith('-----'))
+
+
+@pytest.mark.parametrize('wrap', [str, lambda body: '\n'.join(body[i : i + 64] for i in range(0, len(body), 64))])
+def test_load_private_key_json_with_base64_body(private_key, wrap):
+    secret = json.dumps({'private_key': wrap(base64_body(private_key))})
+
+    assert load_private_key(secret).private_numbers() == private_key.private_numbers()
+
+
+def test_load_private_key_json_with_encrypted_base64_body(private_key):
+    secret = json.dumps({'private_key': base64_body(private_key, b'secret'), 'private_key_passphrase': 'secret'})
 
     assert load_private_key(secret).private_numbers() == private_key.private_numbers()
 
@@ -340,3 +359,61 @@ def test_lazy_executor_creates_client_once():
     assert lazy.execute(STATEMENT, 1, REQUEST_ID, 2) == (STATEMENT, 1, REQUEST_ID, 2)
     lazy.execute(STATEMENT, 1, REQUEST_ID, 2)
     assert len(created) == 1
+
+
+def test_settings_to_env_roundtrip():
+    env = SETTINGS.to_env()
+
+    assert env['FORNAX_SNOWFLAKE_ACCOUNT'] == 'myorg-myaccount'
+    assert SnowflakeSettings.from_env(env) == SETTINGS
+
+
+def test_settings_to_env_skips_unset():
+    settings = SnowflakeSettings(account='a', user='u', private_key_secret_arn='arn')  # ruff: ignore[hardcoded-password-func-arg]
+
+    assert set(settings.to_env()) == {
+        'FORNAX_SNOWFLAKE_ACCOUNT',
+        'FORNAX_SNOWFLAKE_USER',
+        'FORNAX_SNOWFLAKE_PRIVATE_KEY_SECRET_ARN',
+    }
+
+
+class FakeSecretsManager:
+    def __init__(self, secret):
+        self.secret = secret
+        self.calls = []
+
+    def client(self, service):
+        assert service == 'secretsmanager'
+        return self
+
+    def get_secret_value(self, SecretId):  # ruff: ignore[invalid-argument-name]
+        self.calls.append(SecretId)
+        return {'SecretString': self.secret}
+
+
+def test_secrets_manager_key_loader(private_key, monkeypatch):
+    boto3 = FakeSecretsManager(pem(private_key))
+    monkeypatch.setitem(sys.modules, 'boto3', boto3)
+
+    key = secrets_manager_key_loader('arn:key')()
+
+    assert key.private_numbers() == private_key.private_numbers()
+    assert boto3.calls == ['arn:key']
+
+
+@pytest.mark.parametrize(
+    'secret',
+    [
+        'generated-placeholder-value',
+        '{"other": 1}',
+        '-----BEGIN PRIVATE KEY-----\nxx',
+        '{"private_key": "bm90IGEga2V5"}',
+        '{"private_key": "not base64!"}',
+    ],
+)
+def test_secrets_manager_key_loader_invalid_secret(monkeypatch, secret):
+    monkeypatch.setitem(sys.modules, 'boto3', FakeSecretsManager(secret))
+
+    with pytest.raises(SnowflakeUnavailableError, match='cannot load the Snowflake private key from arn:key'):
+        secrets_manager_key_loader('arn:key')()
