@@ -1,3 +1,13 @@
 {
-  "app": "uv run --extra cdk python app.py"
+  "app": "uv run --extra cdk python app.py",
+  "context": {
+    "snowflake": {
+      "account": "myorg-myaccount",
+      "user": "FORNAX_SVC",
+      "private_key_secret": "fornax/snowflake-private-key",
+      "warehouse": "FORNAX_WH",
+      "role": "FORNAX_ROLE",
+      "database": "FORNAX_EXAMPLES"
+    }
+  }
 }
