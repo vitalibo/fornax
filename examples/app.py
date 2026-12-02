@@ -32,7 +32,12 @@ FornaxApi(
         warehouse=snowflake.get('warehouse', 'FORNAX_WH'),
         role=snowflake.get('role', 'FORNAX_ROLE'),
         database=snowflake.get('database', 'FORNAX_EXAMPLES'),
+        storage_integration=snowflake.get('storage_integration', 'FORNAX_S3_INT'),
+        # From DESC STORAGE INTEGRATION after the first deploy (see snowflake/setup.sql, step 6).
+        aws_iam_user_arn=snowflake.get('aws_iam_user_arn') or None,
+        external_id=snowflake.get('external_id') or None,
     ),
+    removal_policy=cdk.RemovalPolicy.RETAIN if stage == 'prod' else cdk.RemovalPolicy.DESTROY,
 )
 
 app.synth()

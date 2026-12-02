@@ -94,6 +94,8 @@ class SnowflakeSettings:
     role: str | None = None
     database: str | None = None
     schema: str | None = None
+    storage_integration: str | None = None
+    """Storage Integration that `COPY INTO` unloads to S3 with (`/async`)."""
 
     @classmethod
     def from_env(cls, environ: dict[str, str] | None = None) -> SnowflakeSettings:
@@ -114,6 +116,7 @@ class SnowflakeSettings:
             role=get('ROLE'),
             database=get('DATABASE'),
             schema=get('SCHEMA'),
+            storage_integration=get('STORAGE_INTEGRATION'),
         )
 
     def to_env(self) -> dict[str, str]:
@@ -127,6 +130,7 @@ class SnowflakeSettings:
             'ROLE': self.role,
             'DATABASE': self.database,
             'SCHEMA': self.schema,
+            'STORAGE_INTEGRATION': self.storage_integration,
         }
         return {ENV_PREFIX + name: value for name, value in values.items() if value}
 

@@ -12,6 +12,10 @@
 -- 5. Try it:
 --      curl -s -X POST -H 'X-Tenant-Id: acme' -H 'Content-Type: application/json' \
 --        -d '{"start_date": "2026-01-01", "end_date": "2026-02-01"}' "$URL/reports/sales/summary/sync"
+-- 6. For /async: run the StorageIntegrationSql stack output as ACCOUNTADMIN (creates FORNAX_S3_INT for the
+--    exports bucket and grants it to FORNAX_ROLE), then the per-tenant grants at the end of this script.
+--    Copy STORAGE_AWS_IAM_USER_ARN and STORAGE_AWS_EXTERNAL_ID from its DESC output into ../cdk.json
+--    ("aws_iam_user_arn", "external_id") and `cdk deploy` again, so Snowflake may assume the export role.
 
 USE ROLE ACCOUNTADMIN;
 
@@ -89,3 +93,7 @@ GRANT ROLE TENANT_GLOBEX_READER TO USER FORNAX_SVC;
 
 -- Check: the fingerprint must match the `iss` claim of the JWT (SHA256:...)
 DESC USER FORNAX_SVC;
+
+-- /async, once FORNAX_S3_INT exists (step 6): every role that runs a report's COPY INTO needs the integration
+-- GRANT USAGE ON INTEGRATION FORNAX_S3_INT TO ROLE TENANT_ACME_READER;
+-- GRANT USAGE ON INTEGRATION FORNAX_S3_INT TO ROLE TENANT_GLOBEX_READER;

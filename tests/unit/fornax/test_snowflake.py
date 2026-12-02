@@ -41,6 +41,7 @@ SETTINGS = SnowflakeSettings(
     role='DEFAULT_ROLE',
     database='DB',
     schema='PUBLIC',
+    storage_integration='FORNAX_S3_INT',
 )
 
 
