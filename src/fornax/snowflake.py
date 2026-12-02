@@ -32,7 +32,8 @@ JWT_RENEW_BEFORE = timedelta(minutes=5)
 CONNECT_TIMEOUT = 5.0
 RETRIES = 2
 RETRY_BACKOFF = 0.5
-PARTITION_READ_TIMEOUT = 10.0
+READ_TIMEOUT = 10.0
+"""Seconds; for requests that do not wait for a statement (partitions, async submission, cancellation)."""
 RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 ENV_PREFIX = 'FORNAX_SNOWFLAKE_'
@@ -94,8 +95,6 @@ class SnowflakeSettings:
     role: str | None = None
     database: str | None = None
     schema: str | None = None
-    storage_integration: str | None = None
-    """Storage Integration that `COPY INTO` unloads to S3 with (`/async`)."""
 
     @classmethod
     def from_env(cls, environ: dict[str, str] | None = None) -> SnowflakeSettings:
@@ -116,7 +115,6 @@ class SnowflakeSettings:
             role=get('ROLE'),
             database=get('DATABASE'),
             schema=get('SCHEMA'),
-            storage_integration=get('STORAGE_INTEGRATION'),
         )
 
     def to_env(self) -> dict[str, str]:
@@ -130,7 +128,6 @@ class SnowflakeSettings:
             'ROLE': self.role,
             'DATABASE': self.database,
             'SCHEMA': self.schema,
-            'STORAGE_INTEGRATION': self.storage_integration,
         }
         return {ENV_PREFIX + name: value for name, value in values.items() if value}
 
@@ -235,7 +232,15 @@ class ResultSet:
 
 
 class StatementExecutor(Protocol):
-    def execute(self, statement: Statement, timeout: int, request_id: UUID, max_result_bytes: int) -> ResultSet: ...
+    def execute(self, statement: Statement, timeout: int, request_id: UUID, max_result_bytes: int) -> ResultSet:
+        """Run the statement and wait for its result."""
+        ...
+
+    def submit(self, statement: Statement, timeout: int, request_id: UUID) -> str:
+        """Start the statement without waiting; returns its handle."""
+        ...
+
+    def cancel(self, handle: str) -> None: ...
 
 
 class HttpClient(Protocol):
@@ -243,7 +248,7 @@ class HttpClient(Protocol):
 
 
 class SnowflakeClient:
-    """Synchronous statements via `POST /api/v2/statements`, with partitioned results fetched on demand."""
+    """Statements via `POST /api/v2/statements`: synchronous with partitioned results, or asynchronous by handle."""
 
     def __init__(
         self,
@@ -264,26 +269,11 @@ class SnowflakeClient:
         return cls(settings, auth)
 
     def execute(self, statement: Statement, timeout: int, request_id: UUID, max_result_bytes: int) -> ResultSet:
-        body: dict[str, Any] = {
-            'statement': statement.sql,
-            'timeout': timeout,
-            'parameters': statement.session,
-        }
-        context = {
-            'warehouse': statement.warehouse or self._settings.warehouse,
-            'role': statement.role or self._settings.role,
-            'database': statement.database or self._settings.database,
-            'schema': statement.schema or self._settings.schema,
-        }
-        body |= {name: value for name, value in context.items() if value}
-        if statement.bindings:
-            body['bindings'] = statement.bindings_to_api()
-
         response = self._request(
             'POST',
             '/api/v2/statements',
             {'requestId': str(request_id), 'async': 'false'},
-            body,
+            self._body(statement, timeout),
             read_timeout=timeout + CONNECT_TIMEOUT,
         )
         handle = response.get('statementHandle')
@@ -301,14 +291,50 @@ class SnowflakeClient:
 
         return ResultSet(columns, [list(map(convert, row, columns, strict=True)) for row in raw_rows])
 
+    def submit(self, statement: Statement, timeout: int, request_id: UUID) -> str:
+        """`202` when accepted; `200` if a retry finds the statement already finished (same `requestId`)."""
+
+        response = self._request(
+            'POST',
+            '/api/v2/statements',
+            {'requestId': str(request_id), 'async': 'true'},
+            self._body(statement, timeout),
+        )
+        handle = response.get('statementHandle')
+        if not handle:
+            raise SnowflakeUnavailableError('Snowflake accepted the statement without a handle')
+        return handle
+
+    def cancel(self, handle: str) -> None:
+        self._request('POST', f'/api/v2/statements/{handle}/cancel', {})
+
+    def _body(self, statement: Statement, timeout: int) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            'statement': statement.sql,
+            'timeout': timeout,
+            'parameters': statement.session,
+        }
+        context = {
+            'warehouse': statement.warehouse or self._settings.warehouse,
+            'role': statement.role or self._settings.role,
+            'database': statement.database or self._settings.database,
+            'schema': statement.schema or self._settings.schema,
+        }
+        body |= {name: value for name, value in context.items() if value}
+        if statement.bindings:
+            body['bindings'] = statement.bindings_to_api()
+        return body
+
     def _request(
         self,
         method: str,
         path: str,
         query: dict[str, str],
         body: dict[str, Any] | None = None,
-        read_timeout: float = PARTITION_READ_TIMEOUT,
+        read_timeout: float = READ_TIMEOUT,
     ) -> dict[str, Any]:
+        # async=true answers 202 once the statement is accepted
+        accepted = {200, 202} if query.get('async') == 'true' else {200}
         for attempt in range(RETRIES + 1):
             params = query | ({'retry': 'true'} if attempt and 'requestId' in query else {})
             try:
@@ -325,7 +351,7 @@ class SnowflakeClient:
             else:
                 status, payload = response.status, _json(response.data)
 
-            if status == 200:
+            if status in accepted:
                 return payload
             if status in RETRYABLE_STATUSES or status is None:
                 if attempt < RETRIES:
@@ -430,6 +456,15 @@ class LazyExecutor:
         self._executor: StatementExecutor | None = None
 
     def execute(self, statement: Statement, timeout: int, request_id: UUID, max_result_bytes: int) -> ResultSet:
+        return self._get().execute(statement, timeout, request_id, max_result_bytes)
+
+    def submit(self, statement: Statement, timeout: int, request_id: UUID) -> str:
+        return self._get().submit(statement, timeout, request_id)
+
+    def cancel(self, handle: str) -> None:
+        self._get().cancel(handle)
+
+    def _get(self) -> StatementExecutor:
         if self._executor is None:
             self._executor = self._factory()
-        return self._executor.execute(statement, timeout, request_id, max_result_bytes)
+        return self._executor

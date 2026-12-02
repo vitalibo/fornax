@@ -87,6 +87,7 @@ fornax/
 ├── renderer.py        # QueryRenderer: Jinja2 + bind() / bind_list() / bind_context() -> (sql, bindings)
 ├── validator.py       # JsonSchemaValidator -> structured validation errors
 ├── snowflake.py       # SnowflakeClient (Key-Pair JWT + SQL API: sync, async, status, cancel)
+├── exports.py         # ExportTarget: S3 prefix of a run and the COPY INTO <location> statement
 ├── runs.py            # RunRepository (Protocol), DynamoDBRunRepository
 ├── service.py         # ExportService (business logic for /sync and /async)
 ├── handler.py         # Powertools APIGatewayRestResolver + default lambda_handler
@@ -221,7 +222,20 @@ Format specifics:
 1. Validate `format`, `compression`, and the JSON body (`400`).
 2. Generate a `runId` (UUID v7) — used in the S3 prefix and as the Snowflake `requestId`.
 3. Render `snowflake.query` (wrapped in `OBJECT_CONSTRUCT_KEEP_NULL(*)` for `format=JSON`).
-4. Submit `COPY INTO <s3_prefix>/{tenant_id}/{reportPath}/{runId}/ FROM (...) DETAILED_OUTPUT = TRUE` to Snowflake (`async=true`, `requestId=runId`, `timeout=3600` or `snowflake.timeout`).
+4. Submit `COPY INTO <s3_prefix>/{tenant_id}/{reportPath}/{runId}/ FROM (...) DETAILED_OUTPUT = TRUE` to Snowflake (`async=true`, `requestId=runId`, `timeout=3600` or `snowflake.timeout`). The statement looks like this (a trailing `;` of the report query is dropped; the report's `bindings`, context and `QUERY_TAG` are kept):
+
+    ```sql
+    COPY INTO 's3://<exports-bucket>/acme/sales/summary/019ac2f4-.../'
+    FROM (
+    SELECT ... WHERE tenant_id = ?
+    )
+    STORAGE_INTEGRATION = FORNAX_S3_INT
+    FILE_FORMAT = (TYPE = CSV FIELD_OPTIONALLY_ENCLOSED_BY = '"' NULL_IF = () EMPTY_FIELD_AS_NULL = FALSE COMPRESSION = GZIP)
+    HEADER = TRUE
+    DETAILED_OUTPUT = TRUE
+    ```
+
+    CSV writes `NULL` as an empty field and an empty string as `""`; `JSON` has no `HEADER`; `FILE_FORMAT` and the other copy options are always literals (Snowflake does not accept bindings there). Bindings inside the `FROM (...)` query are not excluded by the Snowflake docs but not explicitly documented either — to be verified on a real account.
 5. Write the run to DynamoDB (`version=1`, `status=SUBMITTED`, `statementHandle`, `expiresAt` +7 days) — only after Snowflake has accepted the statement.
 6. Respond `202 Accepted` with the header `Location: /v1/reports/{reportPath}/async/{runId}`.
 
@@ -229,7 +243,8 @@ Submission failures:
 
 - **`422` from Snowflake (`QueryFailureStatus`)** — the run is written to DynamoDB directly in `FAILED` status (`finishedAt`, `errors`); the client receives `202 Accepted` (+ `Location`) with a `FAILED` body.
 - **Other `4xx` (`400`/`401`/`403`/`429`)** — no statement is created, nothing is written to DynamoDB, details go to the logs, the client gets `502 Bad Gateway`.
-- **`5xx` or network error** — retry with the same `requestId` and `retry=true` (Snowflake deduplicates execution). If retries are exhausted → `502`, nothing written to DynamoDB.
+- **`5xx` or network error** — retry with the same `requestId` and `retry=true` (Snowflake deduplicates execution; a retry may get `200` for a statement that already finished, which is accepted like `202`). If retries are exhausted → `502`, nothing written to DynamoDB.
+- **Exports not configured** (`FORNAX_EXPORTS_BUCKET` / `FORNAX_SNOWFLAKE_STORAGE_INTEGRATION` missing) — `500` before anything is submitted.
 - **DynamoDB write failure after submission** — best-effort cancellation of the statement by handle, the client gets `502`.
 - **Ambiguous outcome** (the Lambda did not receive a handle or crashed before writing to DynamoDB) — the run is not tracked; any files in S3 are removed by the lifecycle rule ([section 8](#8-limits-and-lifetimes)).
 

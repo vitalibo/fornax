@@ -5,18 +5,30 @@ from fornax.snowflake import Column, ResultSet
 
 
 class FakeExecutor:
-    """In-memory `StatementExecutor`: returns `result` (or raises `error`) and records every call."""
+    """In-memory `StatementExecutor`: returns `result` / `handle` (or raises `error`) and records every call."""
 
-    def __init__(self, result=None, error=None):
+    def __init__(self, result=None, error=None, handle='01b2-handle'):
         self.result = result or ResultSet((Column('ID', 'fixed', 0),), [])
         self.error = error
+        self.handle = handle
         self.calls = []
+        self.submitted = []
+        self.cancelled = []
 
     def execute(self, statement, timeout, request_id, max_result_bytes):
         self.calls.append((statement, timeout, request_id, max_result_bytes))
         if self.error is not None:
             raise self.error
         return self.result
+
+    def submit(self, statement, timeout, request_id):
+        self.submitted.append((statement, timeout, request_id))
+        if self.error is not None:
+            raise self.error
+        return self.handle
+
+    def cancel(self, handle):
+        self.cancelled.append(handle)
 
 
 class FakeRunRepository:
@@ -26,8 +38,11 @@ class FakeRunRepository:
         self.runs = {(r.tenant_id, r.report_path, r.run_id): r for r in runs}
         self.conflicts = 0
         """Number of upcoming `update` calls to reject as if another writer got there first."""
+        self.create_error = None
 
     def create(self, run):
+        if self.create_error is not None:
+            raise self.create_error
         key = (run.tenant_id, run.report_path, run.run_id)
         if key in self.runs:
             raise RunWriteConflictError(run.run_id)

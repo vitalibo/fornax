@@ -22,7 +22,6 @@ def test_to_settings(secret):
         user='FORNAX_SVC',
         private_key_secret_arn='arn:aws:secretsmanager:us-east-1:123456789012:secret:fornax-key-AbCdEf',  # ruff: ignore[hardcoded-password-func-arg]
         role='R',
-        storage_integration='FORNAX_S3_INT',
     )
 
 
@@ -65,7 +64,7 @@ def test_storage_integration_trust(secret):
         external_id='MYACCOUNT_SFCRole=2_abcdefg1234567=',
     )
 
-    assert config.to_settings().storage_integration == 'EXPORTS_INT'
+    assert (config.storage_integration, config.external_id) == ('EXPORTS_INT', 'MYACCOUNT_SFCRole=2_abcdefg1234567=')
 
 
 @pytest.mark.parametrize(

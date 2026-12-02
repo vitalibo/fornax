@@ -14,7 +14,8 @@ from constructs import Construct
 from fornax.cdk.bundling import PACKAGED_REPORTS_DIR, lambda_code
 from fornax.cdk.openapi import build_openapi
 from fornax.cdk.snowflake import SnowflakeConfig
-from fornax.handler import EXPORTS_BUCKET_ENV, REPORTS_DIR_ENV
+from fornax.exports import EXPORTS_BUCKET_ENV, STORAGE_INTEGRATION_ENV
+from fornax.handler import REPORTS_DIR_ENV
 from fornax.models import API_VERSION
 from fornax.reports import ReportRegistry
 from fornax.runs import RUNS_TABLE_ENV
@@ -86,6 +87,7 @@ class FornaxApi(Construct):
                 REPORTS_DIR_ENV: PACKAGED_REPORTS_DIR,
                 RUNS_TABLE_ENV: self.runs_table.table_name,
                 EXPORTS_BUCKET_ENV: self.exports_bucket.bucket_name,
+                STORAGE_INTEGRATION_ENV: snowflake.storage_integration,
                 **snowflake.to_settings().to_env(),
             },
             log_group=logs.LogGroup(self, 'FunctionLogs', retention=logs.RetentionDays.ONE_MONTH),

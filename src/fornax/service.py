@@ -1,4 +1,4 @@
-"""Business logic behind the API; `/sync` runs on Snowflake, async runs are stored but not yet submitted."""
+"""Business logic behind the API: `/sync` statements and `/async` exports (Snowflake + DynamoDB run state)."""
 
 from __future__ import annotations
 
@@ -8,19 +8,26 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid7
 
+from aws_lambda_powertools import Logger
+
+from fornax.exports import ExportsNotConfiguredError, ExportTarget
 from fornax.models import AsyncFormat, Compression, Mode, Report, Run, RunStatus
 from fornax.renderer import QueryRenderer
 from fornax.reports import ReportRegistry
 from fornax.runs import RUN_RETENTION, RunRecord, RunRepository, RunWriteConflictError
-from fornax.snowflake import ResultSet, StatementExecutor
+from fornax.snowflake import ResultSet, StatementExecutor, StatementFailedError
 from fornax.validator import JsonSchemaValidator
 
 SYNC_TIMEOUT = 27
 """Seconds; keeps `/sync` statements under the 29 s API Gateway integration timeout."""
 MAX_SYNC_RESULT_BYTES = 6 * 1024 * 1024
 """Lambda's synchronous response payload limit."""
+ASYNC_TIMEOUT = 3600
+"""Seconds; default `/async` statement timeout when the report sets none."""
 CANCEL_ATTEMPTS = 3
 """Optimistic-locking attempts for `DELETE` before giving up with a conflict."""
+
+logger = Logger(service='fornax')
 
 
 class ReportNotFoundError(Exception):
@@ -29,6 +36,10 @@ class ReportNotFoundError(Exception):
 
 class RunConflictError(Exception):
     """The run is already terminal (or keeps changing concurrently) and cannot be cancelled."""
+
+
+class RunNotStoredError(Exception):
+    """Snowflake accepted the statement but the run could not be stored; the statement was cancelled (best effort)."""
 
 
 class InvalidParametersError(Exception):
@@ -52,11 +63,13 @@ class ExportService:
         registry: ReportRegistry,
         executor: StatementExecutor,
         runs: RunRepository,
+        exports: ExportTarget | None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._registry = registry
         self._executor = executor
         self._runs = runs
+        self._exports = exports
         self._clock = clock
         self._validators = {report.path: JsonSchemaValidator(report.parameters) for report in registry}
         self._renderers = {report.path: QueryRenderer(report.snowflake) for report in registry}
@@ -82,19 +95,37 @@ class ExportService:
     def submit_async(
         self, tenant_id: str, path: str, fmt: AsyncFormat, compression: Compression, parameters: dict[str, Any]
     ) -> Run:
-        self._validate(self.get_report(tenant_id, path, Mode.ASYNC), parameters)
-        del fmt, compression  # stub: used once COPY INTO is submitted to Snowflake
+        report = self.get_report(tenant_id, path, Mode.ASYNC)
+        self._validate(report, parameters)
+        if self._exports is None:
+            raise ExportsNotConfiguredError
+        run_id = uuid7()
+        query = self._renderers[path].render(parameters, tenant_id, path)
+        statement = self._exports.copy_into(query, self._exports.prefix(tenant_id, path, run_id), fmt, compression)
         now = self._now()
         run = RunRecord(
             tenant_id=tenant_id,
             report_path=path,
-            run_id=uuid7(),
+            run_id=run_id,
             status=RunStatus.SUBMITTED,
             created_at=now,
             updated_at=now,
             expires_at=now + RUN_RETENTION,
         )
-        self._runs.create(run)
+        timeout = report.snowflake.timeout or ASYNC_TIMEOUT
+        try:
+            run = replace(run, statement_handle=self._executor.submit(statement, timeout, run_id))
+        except StatementFailedError as e:
+            details = {'code': e.code, 'sql_state': e.sql_state, 'handle': e.handle, 'error': str(e)}
+            logger.warning('Export statement failed on submission', extra={'run_id': str(run_id), **details})
+            run = replace(
+                run,
+                status=RunStatus.FAILED,
+                statement_handle=e.handle,
+                finished_at=now,
+                errors=e.error_type.to_errors(),
+            )
+        self._store_submitted(run)
         return run.to_run().model_copy(update={'updated_at': None})  # the submission response has no updatedAt
 
     def get_run(self, tenant_id: str, path: str, run_id: UUID) -> Run:
@@ -115,6 +146,18 @@ class ExportService:
             except RunWriteConflictError:
                 continue
         raise RunConflictError(run_id)
+
+    def _store_submitted(self, run: RunRecord) -> None:
+        try:
+            self._runs.create(run)
+        except Exception as e:
+            logger.exception('Cannot store the submitted run', extra={'run_id': str(run.run_id)})
+            if run.statement_handle is not None and not run.status.is_terminal:
+                try:
+                    self._executor.cancel(run.statement_handle)
+                except Exception:
+                    logger.exception('Cannot cancel the untracked statement', extra={'handle': run.statement_handle})
+            raise RunNotStoredError(run.run_id) from e
 
     def _find_run(self, tenant_id: str, path: str, run_id: UUID) -> RunRecord:
         """The run of a visible async report; DynamoDB TTL deletion lags, so expiry is checked here too."""

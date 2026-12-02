@@ -5,6 +5,7 @@ from unittest import mock
 
 import pytest
 
+from fornax.exports import ExportTarget
 from fornax.handler import create_app, handle
 from fornax.models import Report
 from fornax.reports import ReportRegistry
@@ -20,6 +21,7 @@ from fornax.snowflake import (
 from tests.unit.fornax.fakes import FakeExecutor, FakeRunRepository
 
 RUN_ID = '019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a'
+EXPORTS = ExportTarget('fornax-exports', 'FORNAX_S3_INT')
 
 
 def make_registry():
@@ -43,7 +45,8 @@ class Client:
         registry = make_registry()
         self.executor = executor or FakeExecutor()
         self.runs = FakeRunRepository()
-        self.app = create_app(registry, service or ExportService(registry, self.executor, self.runs))
+        service = service or ExportService(registry, self.executor, self.runs, EXPORTS)
+        self.app = create_app(registry, service)
         self.tenant = tenant
 
     def request(self, method, path, query=None, body=None, headers=None):
@@ -294,6 +297,44 @@ def test_submit_async(invoke):
     assert set(body) == {'runId', 'status', 'createdAt'}
 
 
+def test_submit_async_failed_in_snowflake():
+    executor = FakeExecutor(error=StatementFailedError('002003', '42S02', 'Object does not exist', 'h'))
+
+    status, headers, body = Client(executor=executor).request('POST', '/reports/customers/async')
+
+    assert status == 202
+    assert headers['Location'] == f'/v1/reports/customers/async/{body["runId"]}'
+    assert body['status'] == 'FAILED'
+    assert body['errors'] == {'runtime': {'details': [{'type': 'compilation', 'msg': 'Failed to compile query'}]}}
+
+
+def test_submit_async_snowflake_unavailable():
+    executor = FakeExecutor(error=SnowflakeUnavailableError('down'))
+
+    status, _, body = Client(executor=executor).request('POST', '/reports/customers/async')
+
+    assert (status, body) == (502, error_body(502))
+
+
+def test_submit_async_run_not_stored():
+    client = Client()
+    client.runs.create_error = RuntimeError('DynamoDB is down')
+
+    status, _, body = client.request('POST', '/reports/customers/async')
+
+    assert (status, body) == (502, error_body(502))
+    assert client.executor.cancelled == ['01b2-handle']
+
+
+def test_submit_async_without_exports():
+    registry = make_registry()
+    service = ExportService(registry, FakeExecutor(), FakeRunRepository(), None)
+
+    status, _, body = Client(service=service).request('POST', '/reports/customers/async')
+
+    assert (status, body) == (500, error_body(500))
+
+
 @pytest.mark.parametrize(
     ('query', 'expected'),
     [
@@ -306,7 +347,7 @@ def test_submit_async(invoke):
     ],
 )
 def test_submit_async_format_and_compression(query, expected):
-    service = mock.Mock(wraps=ExportService(make_registry(), FakeExecutor(), FakeRunRepository()))
+    service = mock.Mock(wraps=ExportService(make_registry(), FakeExecutor(), FakeRunRepository(), EXPORTS))
 
     status, _, _ = Client(service=service).request('POST', '/reports/customers/async', query)
 

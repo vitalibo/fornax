@@ -61,5 +61,4 @@ class SnowflakeConfig:
             role=self.role,
             database=self.database,
             schema=self.schema,
-            storage_integration=self.storage_integration,
         )

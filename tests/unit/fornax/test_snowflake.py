@@ -41,7 +41,6 @@ SETTINGS = SnowflakeSettings(
     role='DEFAULT_ROLE',
     database='DB',
     schema='PUBLIC',
-    storage_integration='FORNAX_S3_INT',
 )
 
 
@@ -294,6 +293,65 @@ def test_execute_rejected(private_key, status):
     assert len(http.calls) == 1
 
 
+@pytest.mark.parametrize('status', [202, 200])
+def test_submit(private_key, status):
+    http = FakeHttp((status, {'statementHandle': '01b2-handle', 'message': 'Asynchronous execution in progress.'}))
+
+    handle = make_client(http, private_key).submit(STATEMENT, 3600, REQUEST_ID)
+
+    assert handle == '01b2-handle'
+    (call,) = http.calls
+    assert (call.method, urlsplit(call.url).path) == ('POST', '/api/v2/statements')
+    assert http.query(0) == {'requestId': str(REQUEST_ID), 'async': 'true'}
+    assert json.loads(call.body) == {
+        'statement': STATEMENT.sql,
+        'timeout': 3600,
+        'parameters': {'QUERY_TAG': 'fornax:acme:sales/summary'},
+        'warehouse': 'REPORT_WH',
+        'role': 'DEFAULT_ROLE',
+        'database': 'DB',
+        'schema': 'PUBLIC',
+        'bindings': {'1': {'type': 'TEXT', 'value': 'acme'}},
+    }
+    assert call.timeout.read_timeout == pytest.approx(10)
+
+
+def test_submit_retries_with_same_request_id(private_key):
+    http = FakeHttp((503, {}), (202, {'statementHandle': 'h'}))
+
+    assert make_client(http, private_key).submit(STATEMENT, 3600, REQUEST_ID) == 'h'
+    assert http.query(1) == {'requestId': str(REQUEST_ID), 'async': 'true', 'retry': 'true'}
+
+
+def test_submit_failed(private_key):
+    error = {'code': '002003', 'sqlState': '42S02', 'message': 'Object does not exist', 'statementHandle': 'h'}
+
+    with pytest.raises(StatementFailedError) as e:
+        make_client(FakeHttp((422, error)), private_key).submit(STATEMENT, 3600, REQUEST_ID)
+
+    assert e.value.error_type is RuntimeErrorType.COMPILATION
+
+
+def test_submit_without_handle(private_key):
+    with pytest.raises(SnowflakeUnavailableError, match='without a handle'):
+        make_client(FakeHttp((202, {})), private_key).submit(STATEMENT, 3600, REQUEST_ID)
+
+
+def test_cancel(private_key):
+    http = FakeHttp((200, {'message': 'successfully canceled'}))
+
+    make_client(http, private_key).cancel('01b2-handle')
+
+    (call,) = http.calls
+    assert (call.method, urlsplit(call.url).path) == ('POST', '/api/v2/statements/01b2-handle/cancel')
+    assert call.body is None
+
+
+def test_execute_does_not_accept_async_response(private_key):
+    with pytest.raises(StatementTimeoutError, match='still running'):
+        make_client(FakeHttp((202, {'statementHandle': 'h'})), private_key).execute(STATEMENT, 27, REQUEST_ID, 1000)
+
+
 @pytest.mark.parametrize(
     ('code', 'sql_state', 'expected'),
     [
@@ -349,17 +407,24 @@ def test_lazy_executor_creates_client_once():
 
     class Executor:
         def execute(self, *args):
-            return args
+            return 'execute', args
+
+        def submit(self, *args):
+            return 'submit', args
+
+        def cancel(self, handle):
+            created.append(handle)
 
     def factory():
-        created.append(1)
+        created.append('client')
         return Executor()
 
     lazy = LazyExecutor(factory)
     assert not created
-    assert lazy.execute(STATEMENT, 1, REQUEST_ID, 2) == (STATEMENT, 1, REQUEST_ID, 2)
-    lazy.execute(STATEMENT, 1, REQUEST_ID, 2)
-    assert len(created) == 1
+    assert lazy.execute(STATEMENT, 1, REQUEST_ID, 2) == ('execute', (STATEMENT, 1, REQUEST_ID, 2))
+    assert lazy.submit(STATEMENT, 1, REQUEST_ID) == ('submit', (STATEMENT, 1, REQUEST_ID))
+    lazy.cancel('h')
+    assert created == ['client', 'h']
 
 
 def test_settings_to_env_roundtrip():

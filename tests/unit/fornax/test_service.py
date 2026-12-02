@@ -4,15 +4,24 @@ from uuid import UUID
 
 import pytest
 
+from fornax.exports import ExportsNotConfiguredError, ExportTarget
 from fornax.models import AsyncFormat, Compression, Report, RunStatus
 from fornax.renderer import Binding
 from fornax.reports import ReportRegistry
 from fornax.runs import RunRecord
-from fornax.service import ExportService, InvalidParametersError, ReportNotFoundError, RunConflictError
+from fornax.service import (
+    ExportService,
+    InvalidParametersError,
+    ReportNotFoundError,
+    RunConflictError,
+    RunNotStoredError,
+)
+from fornax.snowflake import SnowflakeUnavailableError, StatementFailedError
 from tests.unit.fornax.fakes import FakeExecutor, FakeRunRepository
 
 NOW = datetime(2026, 11, 30, 12, 0, 0, 123456, tzinfo=UTC)
 RUN_ID = UUID('019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a')
+EXPORTS = ExportTarget('fornax-exports', 'FORNAX_S3_INT')
 
 
 def report(path, **extra):
@@ -35,11 +44,11 @@ def service(executor, runs):
         report('a'),
         report('b', audience=['globex']),
         report('c', modes=['sync'], snowflake={'query': 'SELECT {{ bind_context("tenant_id") }}', 'timeout': 600}),
-        report('d', modes=['async']),
+        report('d', modes=['async'], snowflake={'query': 'SELECT {{ bind("day") }};', 'role': 'R', 'timeout': 600}),
         report('s', parameters={'type': 'object', 'required': ['day'], 'properties': {'day': {'type': 'string'}}}),
         report('e', audience=['acme', 'globex']),
     ])
-    return ExportService(registry, executor, runs, clock=lambda: NOW)
+    return ExportService(registry, executor, runs, EXPORTS, clock=lambda: NOW)
 
 
 @pytest.mark.parametrize(
@@ -86,7 +95,7 @@ def test_run_sync(service, executor):
 def test_run_sync_uses_shorter_report_timeout(executor):
     registry = ReportRegistry([report('a', snowflake={'query': 'SELECT 1', 'timeout': 5})])
 
-    ExportService(registry, executor, FakeRunRepository()).run_sync('acme', 'a', {})
+    ExportService(registry, executor, FakeRunRepository(), EXPORTS).run_sync('acme', 'a', {})
 
     assert executor.calls[0][1] == 5
 
@@ -103,8 +112,8 @@ def stored_run(status=RunStatus.SUBMITTED, **changes):
     return RunRecord('acme', 'd', RUN_ID, status, created_at=created, **defaults | changes)
 
 
-def test_submit_async_stores_run(service, runs):
-    run = service.submit_async('acme', 'd', AsyncFormat.CSV, Compression.GZIP, {})
+def test_submit_async(service, runs, executor):
+    run = service.submit_async('acme', 'd', AsyncFormat.JSON, Compression.ZSTD, {'day': '2026-01-01'})
 
     assert run.run_id.version == 7
     assert run.to_response() == {
@@ -112,6 +121,12 @@ def test_submit_async_stores_run(service, runs):
         'status': 'SUBMITTED',
         'createdAt': '2026-11-30T12:00:00Z',
     }
+    ((statement, timeout, request_id),) = executor.submitted
+    assert statement.sql.startswith(f"COPY INTO 's3://fornax-exports/acme/d/{run.run_id}/'\nFROM (\nSELECT OBJECT_")
+    assert 'FILE_FORMAT = (TYPE = JSON COMPRESSION = ZSTD)' in statement.sql
+    assert (statement.bindings, statement.role) == ((Binding('TEXT', '2026-01-01'),), 'R')
+    assert statement.session == {'QUERY_TAG': 'fornax:acme:d'}
+    assert (timeout, request_id) == (600, run.run_id)
     assert runs.get('acme', 'd', run.run_id) == RunRecord(
         tenant_id='acme',
         report_path='d',
@@ -120,7 +135,72 @@ def test_submit_async_stores_run(service, runs):
         created_at=datetime(2026, 11, 30, 12, tzinfo=UTC),
         updated_at=datetime(2026, 11, 30, 12, tzinfo=UTC),
         expires_at=datetime(2026, 12, 7, 12, tzinfo=UTC),
+        statement_handle='01b2-handle',
     )
+
+
+def test_submit_async_default_timeout(service, executor):
+    service.submit_async('acme', 'a', AsyncFormat.CSV, Compression.GZIP, {})
+
+    assert executor.submitted[0][1] == 3600
+
+
+def test_submit_async_failed_in_snowflake(service, runs, executor):
+    executor.error = StatementFailedError('002003', '42S02', 'Object does not exist', '01b2-failed')
+
+    run = service.submit_async('acme', 'a', AsyncFormat.CSV, Compression.GZIP, {})
+
+    errors = {'runtime': {'details': [{'type': 'compilation', 'msg': 'Failed to compile query'}]}}
+    assert run.to_response() == {
+        'runId': str(run.run_id),
+        'status': 'FAILED',
+        'createdAt': '2026-11-30T12:00:00Z',
+        'finishedAt': '2026-11-30T12:00:00Z',
+        'errors': errors,
+    }
+    stored = runs.get('acme', 'a', run.run_id)
+    assert (stored.status, stored.statement_handle, stored.errors) == (RunStatus.FAILED, '01b2-failed', errors)
+
+
+def test_submit_async_snowflake_unavailable(service, runs, executor):
+    executor.error = SnowflakeUnavailableError('down')
+
+    with pytest.raises(SnowflakeUnavailableError):
+        service.submit_async('acme', 'a', AsyncFormat.CSV, Compression.GZIP, {})
+    assert not runs.runs
+
+
+def test_submit_async_cancels_untracked_statement(service, runs, executor):
+    runs.create_error = RuntimeError('DynamoDB is down')
+
+    with pytest.raises(RunNotStoredError):
+        service.submit_async('acme', 'a', AsyncFormat.CSV, Compression.GZIP, {})
+    assert executor.cancelled == ['01b2-handle']
+
+
+def test_submit_async_store_failure_survives_cancel_failure(service, runs, executor):
+    runs.create_error = RuntimeError('DynamoDB is down')
+    executor.cancel = lambda handle: (_ for _ in ()).throw(SnowflakeUnavailableError(handle))
+
+    with pytest.raises(RunNotStoredError):
+        service.submit_async('acme', 'a', AsyncFormat.CSV, Compression.GZIP, {})
+
+
+def test_submit_async_failed_run_not_stored(service, runs, executor):
+    executor.error = StatementFailedError('100038', '22018', 'Numeric value is not recognized', 'h')
+    runs.create_error = RuntimeError('DynamoDB is down')
+
+    with pytest.raises(RunNotStoredError):
+        service.submit_async('acme', 'a', AsyncFormat.CSV, Compression.GZIP, {})
+    assert not executor.cancelled
+
+
+def test_submit_async_without_exports(executor, runs):
+    service = ExportService(ReportRegistry([report('a')]), executor, runs, None)
+
+    with pytest.raises(ExportsNotConfiguredError):
+        service.submit_async('acme', 'a', AsyncFormat.CSV, Compression.GZIP, {})
+    assert not executor.submitted
 
 
 def test_submit_async_disabled_mode(service, runs):

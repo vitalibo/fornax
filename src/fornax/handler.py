@@ -19,6 +19,7 @@ from aws_lambda_powertools import Logger
 from aws_lambda_powertools.event_handler import APIGatewayRestResolver, Response
 from aws_lambda_powertools.utilities.data_classes import APIGatewayProxyEvent
 
+from fornax.exports import ExportsNotConfiguredError, ExportTarget
 from fornax.models import API_VERSION, TENANT_ID_PATTERN, AsyncFormat, Compression, Report, Run, SyncFormat
 from fornax.reports import ReportRegistry
 from fornax.runs import DynamoDBRunRepository
@@ -28,6 +29,7 @@ from fornax.service import (
     InvalidParametersError,
     ReportNotFoundError,
     RunConflictError,
+    RunNotStoredError,
 )
 from fornax.snowflake import (
     LazyExecutor,
@@ -44,7 +46,6 @@ DEFAULT_LIMIT = 50
 MAX_LIMIT = 100
 
 REPORTS_DIR_ENV = 'FORNAX_REPORTS_DIR'
-EXPORTS_BUCKET_ENV = 'FORNAX_EXPORTS_BUCKET'
 TENANT_ID_HEADER = 'X-Tenant-Id'
 
 TenantResolver = Callable[[APIGatewayProxyEvent], str | None]
@@ -116,6 +117,15 @@ def _register_error_handlers(app: APIGatewayRestResolver) -> None:
     @app.exception_handler(RunConflictError)
     def run_conflict(_: RunConflictError) -> Response:
         return _error(app, ApiError(HTTPStatus.CONFLICT))
+
+    @app.exception_handler(RunNotStoredError)
+    def run_not_stored(_: RunNotStoredError) -> Response:
+        return _error(app, ApiError(HTTPStatus.BAD_GATEWAY))
+
+    @app.exception_handler(ExportsNotConfiguredError)
+    def exports_not_configured(exc: ExportsNotConfiguredError) -> Response:
+        logger.error('Exports are not configured', exc_info=exc)
+        return _error(app, ApiError(HTTPStatus.INTERNAL_SERVER_ERROR))
 
     @app.exception_handler(StatementFailedError)
     def statement_failed(exc: StatementFailedError) -> Response:
@@ -324,7 +334,8 @@ def _request_id(event: APIGatewayProxyEvent) -> str:
 @cache
 def _default_app() -> Any:
     registry = ReportRegistry.from_directory(os.environ.get(REPORTS_DIR_ENV, 'reports'))
-    return create_app(registry, ExportService(registry, LazyExecutor(), DynamoDBRunRepository.from_env()))
+    service = ExportService(registry, LazyExecutor(), DynamoDBRunRepository.from_env(), ExportTarget.from_env())
+    return create_app(registry, service)
 
 
 def handle(app: APIGatewayRestResolver, event: dict[str, Any], context: Any) -> dict[str, Any]:
