@@ -8,7 +8,7 @@ from fornax.exports import ExportsNotConfiguredError, ExportTarget
 from fornax.models import AsyncFormat, Compression, Report, RunStatus
 from fornax.renderer import Binding
 from fornax.reports import ReportRegistry
-from fornax.runs import RunRecord
+from fornax.runs import ExportFile, RunRecord
 from fornax.service import (
     ExportService,
     InvalidParametersError,
@@ -16,12 +16,14 @@ from fornax.service import (
     RunConflictError,
     RunNotStoredError,
 )
-from fornax.snowflake import SnowflakeUnavailableError, StatementFailedError
-from tests.unit.fornax.fakes import FakeExecutor, FakeRunRepository
+from fornax.snowflake import Column, ResultSet, SnowflakeUnavailableError, StatementFailedError, StatementNotFoundError
+from tests.unit.fornax.fakes import FakeExecutor, FakeRunRepository, FakeS3
 
 NOW = datetime(2026, 11, 30, 12, 0, 0, 123456, tzinfo=UTC)
 RUN_ID = UUID('019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a')
-EXPORTS = ExportTarget('fornax-exports', 'FORNAX_S3_INT')
+EXPORTS = ExportTarget('fornax-exports', 'FORNAX_S3_INT', FakeS3())
+PREFIX = f'acme/d/{RUN_ID}/'
+SIGNED = 'https://fornax-exports.s3.example/{}?op=get_object&expires=86400'
 
 
 def report(path, **extra):
@@ -209,15 +211,132 @@ def test_submit_async_disabled_mode(service, runs):
     assert not runs.runs
 
 
-def test_get_run(service, runs):
-    runs.create(stored_run(RunStatus.RUNNING))
+def copy_output(*files):
+    columns = (Column('FILE_NAME', 'text'), Column('FILE_SIZE', 'fixed', 0), Column('ROW_COUNT', 'fixed', 0))
+    return ResultSet(columns, [list(f) for f in files])
 
-    assert service.get_run('acme', 'd', RUN_ID).to_response() == {
+
+def test_get_run_still_running(service, runs, executor):
+    runs.create(stored_run(RunStatus.SUBMITTED, statement_handle='h'))
+
+    run = service.get_run('acme', 'd', RUN_ID)
+
+    assert run.to_response() == {
         'runId': str(RUN_ID),
         'status': 'RUNNING',
         'createdAt': '2026-11-30T11:00:00Z',
-        'updatedAt': '2026-11-30T11:00:00Z',
+        'updatedAt': '2026-11-30T12:00:00Z',
     }
+    assert executor.polled == ['h']
+    assert runs.get('acme', 'd', RUN_ID).version == 2
+
+
+def test_get_run_unchanged_status_is_not_stored(service, runs, executor):
+    runs.create(stored_run(RunStatus.RUNNING, statement_handle='h'))
+
+    run = service.get_run('acme', 'd', RUN_ID)
+
+    assert run.updated_at == datetime(2026, 11, 30, 11, tzinfo=UTC)
+    assert runs.get('acme', 'd', RUN_ID).version == 1
+    assert executor.polled == ['h']
+
+
+def test_get_run_completed(service, runs, executor):
+    runs.create(stored_run(RunStatus.RUNNING, statement_handle='h'))
+    executor.poll_result = copy_output(['data_0_0_0.csv.gz', 1024, 10], ['data_0_1_0.csv.gz', 512, 5])
+
+    run = service.get_run('acme', 'd', RUN_ID)
+
+    assert run.to_response() == {
+        'runId': str(RUN_ID),
+        'status': 'COMPLETED',
+        'createdAt': '2026-11-30T11:00:00Z',
+        'finishedAt': '2026-11-30T12:00:00Z',
+        'expiresAt': '2026-12-07T11:00:00Z',
+        'links': [SIGNED.format(f'{PREFIX}data_0_0_0.csv.gz'), SIGNED.format(f'{PREFIX}data_0_1_0.csv.gz')],
+    }
+    stored = runs.get('acme', 'd', RUN_ID)
+    assert stored.files == (
+        ExportFile(f'{PREFIX}data_0_0_0.csv.gz', 1024, 10),
+        ExportFile(f'{PREFIX}data_0_1_0.csv.gz', 512, 5),
+    )
+    assert (stored.status, stored.finished_at, stored.version) == (RunStatus.COMPLETED, NOW.replace(microsecond=0), 2)
+
+
+def test_get_run_completed_without_rows(service, runs, executor):
+    runs.create(stored_run(RunStatus.SUBMITTED, statement_handle='h'))
+    executor.poll_result = copy_output()
+
+    assert service.get_run('acme', 'd', RUN_ID).links == ()
+
+
+def test_get_completed_run_signs_links_without_polling(service, runs, executor):
+    files = (ExportFile(f'{PREFIX}data_0_0_0.parquet', 1, 1),)
+    runs.create(stored_run(RunStatus.COMPLETED, statement_handle='h', finished_at=NOW, files=files))
+
+    assert service.get_run('acme', 'd', RUN_ID).links == (SIGNED.format(f'{PREFIX}data_0_0_0.parquet'),)
+    assert not executor.polled
+
+
+def test_get_run_failed(service, runs, executor):
+    runs.create(stored_run(RunStatus.RUNNING, statement_handle='h'))
+    executor.poll_result = StatementFailedError('000630', '57014', 'Statement reached its statement timeout', 'h')
+
+    run = service.get_run('acme', 'd', RUN_ID)
+
+    assert run.to_response() == {
+        'runId': str(RUN_ID),
+        'status': 'FAILED',
+        'createdAt': '2026-11-30T11:00:00Z',
+        'finishedAt': '2026-11-30T12:00:00Z',
+        'errors': {'runtime': {'details': [{'type': 'timeout', 'msg': 'Query execution timed out'}]}},
+    }
+    assert runs.get('acme', 'd', RUN_ID).status is RunStatus.FAILED
+
+
+def test_get_run_expired_in_snowflake(service, runs, executor):
+    runs.create(stored_run(RunStatus.RUNNING, statement_handle='h'))
+    executor.poll_result = StatementNotFoundError('Statement h not found')
+
+    run = service.get_run('acme', 'd', RUN_ID)
+
+    assert (run.status, run.finished_at) == (RunStatus.EXPIRED, NOW.replace(microsecond=0))
+    assert runs.get('acme', 'd', RUN_ID).status is RunStatus.EXPIRED
+
+
+def test_get_run_returns_concurrently_stored_state(service, runs, executor):
+    runs.create(stored_run(RunStatus.RUNNING, statement_handle='h'))
+    executor.poll_result = copy_output(['data_0_0_0.csv.gz', 1, 1])
+    runs.conflicts = 1
+
+    run = service.get_run('acme', 'd', RUN_ID)
+
+    assert run.status is RunStatus.RUNNING
+    assert runs.get('acme', 'd', RUN_ID).version == 1
+
+
+def test_get_run_snowflake_unavailable(service, runs, executor):
+    runs.create(stored_run(RunStatus.RUNNING, statement_handle='h'))
+    executor.poll_result = SnowflakeUnavailableError('down')
+
+    with pytest.raises(SnowflakeUnavailableError):
+        service.get_run('acme', 'd', RUN_ID)
+    assert runs.get('acme', 'd', RUN_ID).version == 1
+
+
+@pytest.mark.parametrize(
+    'run',
+    [
+        stored_run(RunStatus.SUBMITTED),
+        stored_run(RunStatus.CANCELLED, statement_handle='h', finished_at=NOW),
+        stored_run(RunStatus.FAILED, statement_handle='h', finished_at=NOW),
+    ],
+)
+def test_get_run_without_polling(service, runs, executor, run):
+    runs.create(run)
+
+    assert service.get_run('acme', 'd', RUN_ID).status is run.status
+    assert not executor.polled
 
 
 @pytest.mark.parametrize(

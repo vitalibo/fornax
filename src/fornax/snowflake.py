@@ -35,6 +35,7 @@ RETRY_BACKOFF = 0.5
 READ_TIMEOUT = 10.0
 """Seconds; for requests that do not wait for a statement (partitions, async submission, cancellation)."""
 RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+STATEMENT_NOT_FOUND_CODE = '000709'
 
 ENV_PREFIX = 'FORNAX_SNOWFLAKE_'
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -54,6 +55,10 @@ class StatementTimeoutError(SnowflakeError):
 
 class ResultTooLargeError(SnowflakeError):
     """The result set exceeds the allowed size; maps to `413` for `/sync`."""
+
+
+class StatementNotFoundError(SnowflakeError):
+    """Snowflake no longer knows the statement handle (its results were purged)."""
 
 
 class StatementFailedError(SnowflakeError):
@@ -240,6 +245,10 @@ class StatementExecutor(Protocol):
         """Start the statement without waiting; returns its handle."""
         ...
 
+    def poll(self, handle: str) -> ResultSet | None:
+        """Result of a submitted statement, or `None` while it is still running."""
+        ...
+
     def cancel(self, handle: str) -> None: ...
 
 
@@ -269,24 +278,34 @@ class SnowflakeClient:
         return cls(settings, auth)
 
     def execute(self, statement: Statement, timeout: int, request_id: UUID, max_result_bytes: int) -> ResultSet:
-        response = self._request(
+        status, response = self._request(
             'POST',
             '/api/v2/statements',
             {'requestId': str(request_id), 'async': 'false'},
             self._body(statement, timeout),
             read_timeout=timeout + CONNECT_TIMEOUT,
         )
+        if status == 202:
+            # Still running after Snowflake's ~45 s wait; cannot happen with a timeout below that.
+            raise StatementTimeoutError('statement is still running')
+        return self._result_set(response, max_result_bytes)
+
+    def poll(self, handle: str) -> ResultSet | None:
+        status, response = self._request('GET', f'/api/v2/statements/{handle}', {})
+        return None if status == 202 else self._result_set(response)
+
+    def _result_set(self, response: dict[str, Any], max_result_bytes: int | None = None) -> ResultSet:
         handle = response.get('statementHandle')
         metadata = response.get('resultSetMetaData') or {}
         partitions = metadata.get('partitionInfo') or []
         size = sum(p.get('uncompressedSize', 0) for p in partitions)
-        if size > max_result_bytes:
+        if max_result_bytes is not None and size > max_result_bytes:
             raise ResultTooLargeError(f'result set is {size} bytes, the limit is {max_result_bytes}')
 
         columns = tuple(Column(c['name'], c['type'].lower(), c.get('scale')) for c in metadata.get('rowType', []))
         raw_rows = list(response.get('data') or [])
         for partition in range(1, len(partitions)):
-            data = self._request('GET', f'/api/v2/statements/{handle}', {'partition': str(partition)})
+            _, data = self._request('GET', f'/api/v2/statements/{handle}', {'partition': str(partition)})
             raw_rows.extend(data.get('data') or [])
 
         return ResultSet(columns, [list(map(convert, row, columns, strict=True)) for row in raw_rows])
@@ -294,7 +313,7 @@ class SnowflakeClient:
     def submit(self, statement: Statement, timeout: int, request_id: UUID) -> str:
         """`202` when accepted; `200` if a retry finds the statement already finished (same `requestId`)."""
 
-        response = self._request(
+        _, response = self._request(
             'POST',
             '/api/v2/statements',
             {'requestId': str(request_id), 'async': 'true'},
@@ -332,9 +351,9 @@ class SnowflakeClient:
         query: dict[str, str],
         body: dict[str, Any] | None = None,
         read_timeout: float = READ_TIMEOUT,
-    ) -> dict[str, Any]:
-        # async=true answers 202 once the statement is accepted
-        accepted = {200, 202} if query.get('async') == 'true' else {200}
+    ) -> tuple[int, dict[str, Any]]:
+        """`(status, payload)` for `200` and `202` (statement accepted / still running); errors are raised."""
+
         for attempt in range(RETRIES + 1):
             params = query | ({'retry': 'true'} if attempt and 'requestId' in query else {})
             try:
@@ -351,17 +370,22 @@ class SnowflakeClient:
             else:
                 status, payload = response.status, _json(response.data)
 
-            if status in accepted:
-                return payload
+            if status in {200, 202}:
+                return status, payload
             if status in RETRYABLE_STATUSES or status is None:
                 if attempt < RETRIES:
                     self._sleep(RETRY_BACKOFF * 2**attempt)
                     continue
                 raise SnowflakeUnavailableError(f'Snowflake request failed after {attempt + 1} attempts: {status}')
-            raise self._error(status, payload)
+            raise self._error(status, payload, path)
         raise AssertionError('unreachable')  # pragma: no cover
 
-    def _error(self, status: int, payload: dict[str, Any]) -> SnowflakeError:
+    def _error(self, status: int, payload: dict[str, Any], path: str) -> SnowflakeError:
+        if status == 422 and str(payload.get('code', '')) == STATEMENT_NOT_FOUND_CODE:
+            return StatementNotFoundError(payload.get('message', 'statement not found'))
+        if status == 404 and path.startswith('/api/v2/statements/'):
+            # Not documented for a purged handle, but the only sensible reading for a handle-scoped endpoint.
+            return StatementNotFoundError(payload.get('message', 'statement not found'))
         if status == 408:
             return StatementTimeoutError(payload.get('message', 'statement timed out'))
         if status == 422:
@@ -371,9 +395,6 @@ class SnowflakeClient:
                 str(payload.get('message', '')),
                 payload.get('statementHandle'),
             )
-        if status == 202:
-            # Still running after Snowflake's ~45 s wait; cannot happen with a timeout below that.
-            return StatementTimeoutError('statement is still running')
         logger.error('Snowflake rejected the request', extra={'status': status, 'response': payload})
         return SnowflakeUnavailableError(f'Snowflake rejected the request: {status}')
 
@@ -460,6 +481,9 @@ class LazyExecutor:
 
     def submit(self, statement: Statement, timeout: int, request_id: UUID) -> str:
         return self._get().submit(statement, timeout, request_id)
+
+    def poll(self, handle: str) -> ResultSet | None:
+        return self._get().poll(handle)
 
     def cancel(self, handle: str) -> None:
         self._get().cancel(handle)

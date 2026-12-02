@@ -18,10 +18,10 @@ from fornax.snowflake import (
     StatementFailedError,
     StatementTimeoutError,
 )
-from tests.unit.fornax.fakes import FakeExecutor, FakeRunRepository
+from tests.unit.fornax.fakes import FakeExecutor, FakeRunRepository, FakeS3
 
 RUN_ID = '019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a'
-EXPORTS = ExportTarget('fornax-exports', 'FORNAX_S3_INT')
+EXPORTS = ExportTarget('fornax-exports', 'FORNAX_S3_INT', FakeS3())
 
 
 def make_registry():
@@ -383,7 +383,34 @@ def test_get_run(invoke):
 
     assert status == 200
     assert headers['Retry-After'] == '10'
-    assert body == submitted | {'updatedAt': submitted['createdAt']}
+    assert body['status'] == 'RUNNING'
+    assert set(body) == {'runId', 'status', 'createdAt', 'updatedAt'}
+
+
+def test_get_completed_run():
+    client = Client()
+    _, _, submitted = client.request('POST', '/reports/customers/async')
+    columns = (Column('FILE_NAME', 'text'), Column('FILE_SIZE', 'fixed', 0), Column('ROW_COUNT', 'fixed', 0))
+    client.executor.poll_result = ResultSet(columns, [['data_0_0_0.csv.gz', 10, 1]])
+
+    status, headers, body = client.request('GET', f'/reports/customers/async/{submitted["runId"]}')
+
+    assert status == 200
+    assert 'Retry-After' not in headers
+    assert body['status'] == 'COMPLETED'
+    key = f'acme/customers/{submitted["runId"]}/data_0_0_0.csv.gz'
+    assert body['links'] == [f'https://fornax-exports.s3.example/{key}?op=get_object&expires=86400']
+    assert set(body) == {'runId', 'status', 'createdAt', 'finishedAt', 'expiresAt', 'links'}
+
+
+def test_get_run_snowflake_unavailable():
+    client = Client()
+    _, _, submitted = client.request('POST', '/reports/customers/async')
+    client.executor.poll_result = SnowflakeUnavailableError('down')
+
+    status, _, body = client.request('GET', f'/reports/customers/async/{submitted["runId"]}')
+
+    assert (status, body) == (502, error_body(502))
 
 
 def test_get_unknown_run(invoke):

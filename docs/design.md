@@ -74,7 +74,7 @@ DynamoDB is required for `/async` for two reasons: the export path `.../{runId}/
 | `expiresAt` | Number (TTL) | Auto-deletion after 7 days                                               |
 | `version`   | Number       | Optimistic locking ([section 5](#concurrent-updates-optimistic-locking)) |
 
-Other item attributes: `status`, `statementHandle`, `files` (list of `{name, size, rows}` maps), `createdAt`, `updatedAt`, `finishedAt` (ISO 8601 UTC strings), `errors` (JSON string). Optional attributes are only ever added, never cleared. Reads are strongly consistent; since TTL deletion lags, the Lambda also treats items with `expiresAt` in the past as missing.
+Other item attributes: `status`, `statementHandle`, `files` (list of `{name, size, rows}` maps, `name` is the S3 object key), `createdAt`, `updatedAt`, `finishedAt` (ISO 8601 UTC strings), `errors` (JSON string). Optional attributes are only ever added, never cleared. Reads are strongly consistent; since TTL deletion lags, the Lambda also treats items with `expiresAt` in the past as missing.
 
 ### Package Structure
 
@@ -256,6 +256,8 @@ Submission failures:
     - Otherwise, if the status changed — conditional write to DynamoDB (`COMPLETED` stores the file list, `FAILED` stores `errors`, all terminal statuses store `finishedAt`).
     - On a write conflict, the re-read state is returned.
 3. For `COMPLETED`, fresh presigned URLs are signed into `links`; for non-terminal statuses, `Retry-After: 10` is added.
+
+Snowflake status mapping: `202` → `RUNNING`; `200` → `COMPLETED` (the result set, all partitions, is the `COPY INTO` output); `422` → `FAILED` (same classification as `/sync`), except code `000709` ("Statement … not found") → `EXPIRED`; `404` on the handle → `EXPIRED` (not documented for purged handles, assumed); other errors → `502` without changing the run. The `COPY INTO` output is expected to have the columns `FILE_NAME`, `FILE_SIZE`, `ROW_COUNT` (case-insensitive; the exact names are not documented — to be verified on a real account): rows without a file name are skipped, and other columns fail the request with `502` and the actual column names in the logs. `FILE_NAME` may be relative to the run prefix or a full `s3://` URI; it is stored as the object key.
 
 ### Async Cancellation (`DELETE /v1/reports/{reportPath}/async/{runId}`)
 

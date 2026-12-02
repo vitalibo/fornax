@@ -1,10 +1,15 @@
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
+import boto3
 import pytest
+from botocore.config import Config
 
 from fornax.exports import ExportTarget
 from fornax.models import AsyncFormat, Compression
 from fornax.renderer import Binding, Statement
+from fornax.runs import ExportFile
+from fornax.snowflake import Column, ResultSet, SnowflakeUnavailableError
 
 RUN_ID = UUID('019ac2f4-8b10-7c4d-9a12-3f4e5d6c7b8a')
 TARGET = ExportTarget('fornax-exports', 'FORNAX_S3_INT')
@@ -89,3 +94,64 @@ def test_copy_into_embeds_query_safely(sql):
 )
 def test_from_env(env, expected):
     assert ExportTarget.from_env(env) == expected
+
+
+def test_from_env_creates_s3_client():
+    target = ExportTarget.from_env({'FORNAX_EXPORTS_BUCKET': 'b', 'FORNAX_SNOWFLAKE_STORAGE_INTEGRATION': 'INT'})
+
+    assert target.s3.meta.service_model.service_name == 's3'
+
+
+def copy_output(*rows, columns=('FILE_NAME', 'FILE_SIZE', 'ROW_COUNT')):
+    types = {'FILE_NAME': Column('FILE_NAME', 'text'), 'FILE_SIZE': Column('FILE_SIZE', 'fixed', 0)}
+    return ResultSet(tuple(types.get(name, Column(name, 'fixed', 0)) for name in columns), [list(r) for r in rows])
+
+
+@pytest.mark.parametrize(
+    'file_name',
+    ['data_0_0_0.csv.gz', f'{PREFIX}data_0_0_0.csv.gz', f's3://fornax-exports/{PREFIX}data_0_0_0.csv.gz'],
+)
+def test_files(file_name):
+    result = copy_output([file_name, 1024, 10], ['data_0_1_0.csv.gz', 512, 5])
+
+    assert TARGET.files(result, PREFIX) == (
+        ExportFile(f'{PREFIX}data_0_0_0.csv.gz', 1024, 10),
+        ExportFile(f'{PREFIX}data_0_1_0.csv.gz', 512, 5),
+    )
+
+
+def test_files_lowercase_columns():
+    result = copy_output(['data_0_0_0.json.gz', 1, 1], columns=('file_name', 'file_size', 'row_count'))
+
+    assert TARGET.files(result, PREFIX) == (ExportFile(f'{PREFIX}data_0_0_0.json.gz', 1, 1),)
+
+
+@pytest.mark.parametrize('rows', [[], [[None, 0, 0]], [['', 0, 0]]])
+def test_files_without_rows(rows):
+    assert TARGET.files(copy_output(*rows), PREFIX) == ()
+
+
+def test_files_unexpected_columns():
+    result = copy_output([10, 100, 50], columns=('ROWS_UNLOADED', 'INPUT_BYTES', 'OUTPUT_BYTES'))
+
+    with pytest.raises(SnowflakeUnavailableError, match='ROWS_UNLOADED, INPUT_BYTES, OUTPUT_BYTES'):
+        TARGET.files(result, PREFIX)
+
+
+def test_link():
+    s3 = boto3.client(
+        's3',
+        region_name='eu-west-1',
+        aws_access_key_id='AKIDEXAMPLE',
+        aws_secret_access_key='secret',  # ruff: ignore[hardcoded-password-func-arg]
+        config=Config(signature_version='s3v4'),
+    )
+    target = ExportTarget('fornax-exports', 'FORNAX_S3_INT', s3)
+
+    url = urlsplit(target.link(ExportFile(f'{PREFIX}data_0_0_0.csv.gz', 1024, 10)))
+
+    assert url.netloc.startswith('fornax-exports.s3.')
+    assert url.path == f'/{PREFIX}data_0_0_0.csv.gz'
+    query = parse_qs(url.query)
+    assert query['X-Amz-Expires'] == ['86400']
+    assert query['X-Amz-Algorithm'] == ['AWS4-HMAC-SHA256']

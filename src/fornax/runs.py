@@ -26,6 +26,7 @@ class RunWriteConflictError(Exception):
 @dataclass(frozen=True)
 class ExportFile:
     name: str
+    """S3 object key."""
     size: int
     rows: int
 

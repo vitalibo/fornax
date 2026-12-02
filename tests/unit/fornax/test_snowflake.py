@@ -23,6 +23,7 @@ from fornax.snowflake import (
     SnowflakeSettings,
     SnowflakeUnavailableError,
     StatementFailedError,
+    StatementNotFoundError,
     StatementTimeoutError,
     classify_failure,
     convert,
@@ -335,6 +336,56 @@ def test_submit_failed(private_key):
 def test_submit_without_handle(private_key):
     with pytest.raises(SnowflakeUnavailableError, match='without a handle'):
         make_client(FakeHttp((202, {})), private_key).submit(STATEMENT, 3600, REQUEST_ID)
+
+
+def test_poll_running(private_key):
+    http = FakeHttp((202, {'code': '333334', 'statementHandle': '01b2-handle'}))
+
+    assert make_client(http, private_key).poll('01b2-handle') is None
+    (call,) = http.calls
+    assert (call.method, urlsplit(call.url).path, call.body) == ('GET', '/api/v2/statements/01b2-handle', None)
+
+
+def test_poll_completed_with_partitions(private_key):
+    row_type = [
+        {'name': 'FILE_NAME', 'type': 'TEXT'},
+        {'name': 'FILE_SIZE', 'type': 'FIXED', 'scale': 0},
+        {'name': 'ROW_COUNT', 'type': 'FIXED', 'scale': 0},
+    ]
+    partitions = [{'rowCount': 1, 'uncompressedSize': 10**9}, {'rowCount': 1, 'uncompressedSize': 10**9}]
+    http = FakeHttp(
+        (200, result([['data_0_0_0.csv.gz', '100', '3']], row_type, partitions, '01b2-handle')),
+        (200, {'data': [['data_0_1_0.csv.gz', '50', '2']]}),
+    )
+
+    rs = make_client(http, private_key).poll('01b2-handle')
+
+    assert list(rs.records()) == [
+        {'FILE_NAME': 'data_0_0_0.csv.gz', 'FILE_SIZE': 100, 'ROW_COUNT': 3},
+        {'FILE_NAME': 'data_0_1_0.csv.gz', 'FILE_SIZE': 50, 'ROW_COUNT': 2},
+    ]
+    assert http.query(1) == {'partition': '1'}
+
+
+def test_poll_failed(private_key):
+    error = {'code': '000630', 'sqlState': '57014', 'message': 'Statement reached its timeout', 'statementHandle': 'h'}
+
+    with pytest.raises(StatementFailedError) as e:
+        make_client(FakeHttp((422, error)), private_key).poll('h')
+
+    assert e.value.error_type is RuntimeErrorType.TIMEOUT
+
+
+@pytest.mark.parametrize(
+    'response',
+    [
+        (422, {'code': '000709', 'sqlState': '02000', 'message': 'Statement h not found'}),
+        (404, {'message': 'not found'}),
+    ],
+)
+def test_poll_purged_statement(private_key, response):
+    with pytest.raises(StatementNotFoundError):
+        make_client(FakeHttp(response), private_key).poll('h')
 
 
 def test_cancel(private_key):
