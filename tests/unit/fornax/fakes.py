@@ -16,6 +16,7 @@ class FakeExecutor:
         self.cancelled = []
         self.polled = []
         self.poll_result = None
+        self.cancel_error = None
         """What `poll` returns (`None` = still running) or raises (an exception)."""
 
     def execute(self, statement, timeout, request_id, max_result_bytes):
@@ -38,6 +39,8 @@ class FakeExecutor:
 
     def cancel(self, handle):
         self.cancelled.append(handle)
+        if self.cancel_error is not None:
+            raise self.cancel_error
 
 
 class FakeRunRepository:

@@ -447,6 +447,19 @@ def test_cancel_terminal_run(invoke):
     assert (status, body) == (409, error_body(409))
 
 
+def test_cancel_run_that_completed_first():
+    client = Client()
+    _, _, submitted = client.request('POST', '/reports/inventory/snapshot/async')
+    columns = (Column('FILE_NAME', 'text'), Column('FILE_SIZE', 'fixed', 0), Column('ROW_COUNT', 'fixed', 0))
+    client.executor.poll_result = ResultSet(columns, [['data_0_0_0.csv.gz', 10, 1]])
+
+    status, _, body = client.request('DELETE', f'/reports/inventory/snapshot/async/{submitted["runId"]}')
+
+    assert (status, body) == (409, error_body(409))
+    _, _, run = client.request('GET', f'/reports/inventory/snapshot/async/{submitted["runId"]}')
+    assert run['status'] == 'COMPLETED'
+
+
 def test_stage_prefix_is_stripped(invoke):
     status, _, _ = invoke('GET', '/v1/reports/customers')
 

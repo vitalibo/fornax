@@ -265,6 +265,8 @@ Snowflake status mapping: `202` → `RUNNING`; `200` → `COMPLETED` (the result
 2. Call `POST /api/v2/statements/{handle}/cancel` + re-read the status from Snowflake. If the statement finished before cancellation, the actual status (`COMPLETED` or `FAILED`) is stored; if Snowflake no longer returns it — `EXPIRED`; in both cases `409 Conflict` is returned. Otherwise — `CANCELLED` (`finishedAt`).
 3. The write is conditional: on conflict the run is re-read — `409` for a terminal run, otherwise retry with the new `version` (up to 3 attempts). The item stays in DynamoDB until TTL.
 
+Details of step 2: the follow-up status read uses the same mapping as `GET`. A statement that is still running right after the cancel request, or that reports `000604` (cancelled), becomes `CANCELLED`. A `422` from the cancel endpoint itself (behavior for finished statements is not documented) is logged and the status read decides; `000709` from it means `EXPIRED`. Snowflake being unavailable → `502`, and the run is left unchanged. The cancel request is repeated on every optimistic-locking retry (cancelling twice is harmless).
+
 ## 5. Async Run Statuses and Results
 
 ```text

@@ -378,6 +378,79 @@ def test_cancel_run(service, runs, status):
     )
 
 
+CANCELLED_IN_SNOWFLAKE = StatementFailedError('000604', '57014', 'SQL execution canceled', 'h')
+
+
+@pytest.mark.parametrize('poll_result', [None, CANCELLED_IN_SNOWFLAKE])
+def test_cancel_run_in_snowflake(service, runs, executor, poll_result):
+    runs.create(stored_run(RunStatus.RUNNING, statement_handle='h'))
+    executor.poll_result = poll_result
+
+    run = service.cancel_run('acme', 'd', RUN_ID)
+
+    assert run.to_response() == {
+        'runId': str(RUN_ID),
+        'status': 'CANCELLED',
+        'createdAt': '2026-11-30T11:00:00Z',
+        'finishedAt': '2026-11-30T12:00:00Z',
+    }
+    assert (executor.cancelled, executor.polled) == (['h'], ['h'])
+    stored = runs.get('acme', 'd', RUN_ID)
+    assert (stored.status, stored.errors, stored.version) == (RunStatus.CANCELLED, None, 2)
+
+
+@pytest.mark.parametrize(
+    ('snowflake', 'status'),
+    [
+        ((None, 'completed'), RunStatus.COMPLETED),
+        ((StatementFailedError('000000', '', 'already finished', 'h'), 'completed'), RunStatus.COMPLETED),
+        ((None, StatementFailedError('100038', '22018', 'Numeric value is not recognized', 'h')), RunStatus.FAILED),
+        ((None, StatementNotFoundError('gone')), RunStatus.EXPIRED),
+        ((StatementNotFoundError('Statement h not found'), None), RunStatus.EXPIRED),
+    ],
+)
+def test_cancel_run_that_finished_first(service, runs, executor, snowflake, status):
+    """`snowflake` is what cancel raises and what the follow-up poll returns."""
+
+    runs.create(stored_run(RunStatus.RUNNING, statement_handle='h'))
+    executor.cancel_error, poll_result = snowflake
+    executor.poll_result = copy_output(['data_0_0_0.csv.gz', 1, 1]) if poll_result == 'completed' else poll_result
+
+    with pytest.raises(RunConflictError):
+        service.cancel_run('acme', 'd', RUN_ID)
+
+    stored = runs.get('acme', 'd', RUN_ID)
+    assert (stored.status, stored.finished_at, stored.version) == (status, NOW.replace(microsecond=0), 2)
+
+
+def test_cancel_run_completed_first_keeps_files(service, runs, executor):
+    runs.create(stored_run(RunStatus.SUBMITTED, statement_handle='h'))
+    executor.poll_result = copy_output(['data_0_0_0.csv.gz', 1024, 10])
+
+    with pytest.raises(RunConflictError):
+        service.cancel_run('acme', 'd', RUN_ID)
+
+    assert runs.get('acme', 'd', RUN_ID).files == (ExportFile(f'{PREFIX}data_0_0_0.csv.gz', 1024, 10),)
+    assert service.get_run('acme', 'd', RUN_ID).links == (SIGNED.format(f'{PREFIX}data_0_0_0.csv.gz'),)
+
+
+def test_cancel_run_snowflake_unavailable(service, runs, executor):
+    runs.create(stored_run(RunStatus.RUNNING, statement_handle='h'))
+    executor.cancel_error = SnowflakeUnavailableError('down')
+
+    with pytest.raises(SnowflakeUnavailableError):
+        service.cancel_run('acme', 'd', RUN_ID)
+    assert runs.get('acme', 'd', RUN_ID).version == 1
+
+
+def test_cancel_run_retries_cancel_after_conflict(service, runs, executor):
+    runs.create(stored_run(RunStatus.RUNNING, statement_handle='h'))
+    runs.conflicts = 1
+
+    assert service.cancel_run('acme', 'd', RUN_ID).status is RunStatus.CANCELLED
+    assert executor.cancelled == ['h', 'h']
+
+
 @pytest.mark.parametrize('status', [s for s in RunStatus if s.is_terminal])
 def test_cancel_terminal_run(service, runs, status):
     runs.create(stored_run(status, finished_at=NOW))

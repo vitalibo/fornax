@@ -11,7 +11,7 @@ from uuid import UUID, uuid7
 from aws_lambda_powertools import Logger
 
 from fornax.exports import ExportsNotConfiguredError, ExportTarget
-from fornax.models import AsyncFormat, Compression, Mode, Report, Run, RunStatus
+from fornax.models import AsyncFormat, Compression, Mode, Report, Run, RunStatus, RuntimeErrorType
 from fornax.renderer import QueryRenderer
 from fornax.reports import ReportRegistry
 from fornax.runs import RUN_RETENTION, RunRecord, RunRepository, RunWriteConflictError
@@ -170,19 +170,41 @@ class ExportService:
         return self._exports
 
     def cancel_run(self, tenant_id: str, path: str, run_id: UUID) -> Run:
+        """Cancel in Snowflake; a statement that finished first keeps its actual status and is a conflict."""
+
         for _ in range(CANCEL_ATTEMPTS):
             run = self._find_run(tenant_id, path, run_id)
             if run.status.is_terminal:
                 raise RunConflictError(run_id)
-            now = self._now()
-            # stub: the statement is not cancelled in Snowflake yet
+            outcome = self._cancel_statement(run)
             try:
-                return self._runs.update(
-                    replace(run, status=RunStatus.CANCELLED, updated_at=now, finished_at=now)
-                ).to_run()
+                stored = self._runs.update(outcome)
             except RunWriteConflictError:
-                continue
+                continue  # re-read: conflict if it became terminal, otherwise retry with the new version
+            if stored.status is not RunStatus.CANCELLED:
+                raise RunConflictError(run_id)
+            return stored.to_run()
         raise RunConflictError(run_id)
+
+    def _cancel_statement(self, run: RunRecord) -> RunRecord:
+        """The run after asking Snowflake to cancel its statement (not stored)."""
+
+        now = self._now()
+        cancelled = replace(run, status=RunStatus.CANCELLED, updated_at=now, finished_at=now)
+        if run.statement_handle is None:
+            return cancelled
+        try:
+            self._executor.cancel(run.statement_handle)
+        except StatementNotFoundError:
+            return replace(run, status=RunStatus.EXPIRED, updated_at=now, finished_at=now)
+        except StatementFailedError as e:
+            # Not documented for a finished statement; its actual status is read below.
+            logger.info('Statement was not cancelled', extra={'run_id': str(run.run_id), 'error': str(e)})
+        observed = self._refresh(run, run.statement_handle)
+        # Still running right after the request: cancellation is in progress.
+        if observed.status is RunStatus.RUNNING or observed.errors == RuntimeErrorType.CANCELLED.to_errors():
+            return cancelled
+        return observed
 
     def _store_submitted(self, run: RunRecord) -> None:
         try:
